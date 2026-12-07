@@ -45,7 +45,7 @@ def create_app(
 
     app = FastAPI(
         title="流水线协同",
-        version="4.1.0",
+        version="4.1.1",
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,

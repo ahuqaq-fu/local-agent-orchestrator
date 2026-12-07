@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import secrets
 import time
 import uuid
@@ -102,12 +103,13 @@ def generate_offline_qr_data_url(content: str) -> str:
         buf = io.BytesIO()
         img.save(buf)
         raw_svg = buf.getvalue().decode("utf-8", errors="replace")
-        # 补上纯白背景，保证深色/浅色背景下手机相机都秒扫识别
+        # 在 <svg ...> 开始标签内部补上纯白背景，保证深色/浅色背景下手机相机都秒扫识别且 XML 合法
         if 'fill="#ffffff"' not in raw_svg.lower():
-            raw_svg = raw_svg.replace(
-                ">",
-                '><rect width="100%" height="100%" fill="#ffffff"/>',
-                1,
+            raw_svg = re.sub(
+                r"(<svg\b[^>]*>)",
+                r'\1<rect width="100%" height="100%" fill="#ffffff"/>',
+                raw_svg,
+                count=1,
             )
         svg_bytes = raw_svg.encode("utf-8")
     except Exception as exc:

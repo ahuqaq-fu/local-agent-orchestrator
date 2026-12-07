@@ -195,7 +195,7 @@ def main(argv: list[str] | None = None) -> None:
         from app.main import app
 
         print("=" * 60)
-        print("  流水线协同 v4.1.0")
+        print("  流水线协同 v4.1.1")
         print("=" * 60)
         print(f"  访问地址 : {url}")
         print(f"  数据目录 : {DATA_DIR}")
