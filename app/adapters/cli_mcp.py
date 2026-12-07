@@ -6,12 +6,16 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 from app.adapters.base import BaseAdapter, ExecuteResult, TestResult, clean_output
 from app.error_translator import translate_exception
+
+# Windows GUI 进程派生控制台子进程时必须携带 CREATE_NO_WINDOW，彻底杜绝桌面弹出 cmd 黑框
+_WIN_NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
 
 
 def _common_cli_search_dirs(extra_dirs: list[Path] | None = None) -> list[Path]:
@@ -114,11 +118,9 @@ def _extract_cli_text(raw_stdout: str) -> str:
 
 
 def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
-    """跨平台强杀子进程及其衍生进程树（Windows 使用 taskkill /T /F）。"""
+    """跨平台强杀子进程及其衍生进程树（Windows 使用静默无弹窗 taskkill /T /F）。"""
     pid = getattr(proc, "pid", None)
     if pid and sys.platform == "win32":
-        import subprocess
-
         try:
             subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
@@ -126,6 +128,7 @@ def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
                 stderr=subprocess.DEVNULL,
                 timeout=3,
                 check=False,
+                creationflags=_WIN_NO_WINDOW_FLAGS,
             )
             return
         except Exception:
@@ -165,13 +168,19 @@ class CliMcpAdapter(BaseAdapter):
         *,
         stdin_text: str | None = None,
         max_out_len: int | None = 260,
+        env: dict[str, str] | None = None,
     ) -> tuple[int, str, str]:
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        spawn_kwargs: dict[str, object] = {
+            "stdin": asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        if env is not None:
+            spawn_kwargs["env"] = env
+        if sys.platform == "win32":
+            spawn_kwargs["creationflags"] = _WIN_NO_WINDOW_FLAGS
+
+        proc = await asyncio.create_subprocess_exec(*argv, **spawn_kwargs)
         stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
         try:
             stdout_b, stderr_b = await asyncio.wait_for(
@@ -292,19 +301,36 @@ class CliMcpAdapter(BaseAdapter):
             input_mode = str(self.endpoint_config.get("input_mode") or "auto").strip().lower()
 
             has_placeholder = any(("{prompt}" in a or "{system_prompt}" in a) for a in raw_args)
+            is_win_batch = sys.platform == "win32" and resolved.suffix.lower() in (".cmd", ".bat")
+            prompt_unsafe_for_cmd = ("\n" in combined_prompt) or ("\r" in combined_prompt) or (len(combined_prompt) > 900)
             exec_args: list[str] = []
             stdin_payload: str | None = None
 
-            if has_placeholder:
+            if has_placeholder and is_win_batch and prompt_unsafe_for_cmd:
+                # Windows .cmd/.bat 通过 cmd.exe 传参遇到换行符会直接截断后面的用户需求；自动改走完整 stdin 通道
+                skip_prev_flag = {"-p", "--prompt", "--print"}
+                for a in raw_args:
+                    if "{prompt}" in a or "{system_prompt}" in a:
+                        if exec_args and exec_args[-1].lower() in skip_prev_flag:
+                            exec_args.pop()
+                        continue
+                    exec_args.append(a)
+                stdin_payload = combined_prompt
+            elif has_placeholder:
                 for a in raw_args:
                     replaced = a.replace("{system_prompt}", system_prompt).replace("{prompt}", combined_prompt)
                     exec_args.append(replaced)
-            elif input_mode == "arg":
+            elif input_mode == "arg" and not (is_win_batch and prompt_unsafe_for_cmd):
                 exec_args = [*raw_args, combined_prompt]
             else:
                 # 默认 stdin 模式（兼容 Antigravity CLI / Gemini CLI / 本地 Python 脚本，不受命令行长度限制）
                 exec_args = list(raw_args)
                 stdin_payload = combined_prompt
+
+            exec_env: dict[str, str] | None = None
+            if "gemini" in resolved.stem.lower():
+                exec_env = os.environ.copy()
+                exec_env.setdefault("GEMINI_CLI_TRUST_WORKSPACE", "true")
 
             argv = self._build_exec_argv(resolved, exec_args)
             code, out, err = await self._run_exec(
@@ -312,6 +338,7 @@ class CliMcpAdapter(BaseAdapter):
                 self.timeout_sec,
                 stdin_text=stdin_payload,
                 max_out_len=None,
+                env=exec_env,
             )
             latency_ms = max(1, int((time.perf_counter() - started) * 1000))
 

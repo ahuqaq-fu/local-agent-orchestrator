@@ -180,7 +180,7 @@ class WorkflowOrchestrator:
             if not bound:
                 fallback_reason = f"指定工具 {bound_id} 不存在"
             elif bound["agent_id"] in excluded:
-                fallback_reason = f"原定工具「{bound['display_name']}」本步执行失败或限流"
+                fallback_reason = f"原定工具「{bound['display_name']}」本步未能完成"
             elif bound["status"] != "idle":
                 fallback_reason = f"原定工具「{bound['display_name']}」处于 {bound['status']} 状态"
             else:
@@ -553,20 +553,23 @@ class WorkflowOrchestrator:
                         )
                         break
 
-                    # 执行失败 / 429 限流 / 超时 -> 自动冷却并继续寻找下一备用工具顶班
+                    # 仅真正触发 429/额度限流时置入冷却；单次超时或普通报错仅在本步尝试备用工具顶班，不误伤后续步骤
                     last_error_msg = exec_res.error_message or "执行失败"
-                    should_cooldown = exec_res.is_rate_limit or exec_res.is_timeout or exec_res.retryable
+                    should_cooldown = bool(exec_res.is_rate_limit)
                     if should_cooldown:
                         self.mark_agent_cooldown(agent["agent_id"])
+                    if should_cooldown:
+                        fail_suffix = "（触发限流，已置入冷却并尝试备用工具顶班）"
+                    elif exec_res.is_timeout:
+                        fail_suffix = "（单次响应超时，正在尝试备用工具接力，未锁定额度冷却）"
+                    else:
+                        fail_suffix = "（正在尝试备用工具接力）"
                     self.db.add_execution_log(
                         task_id=task_id,
                         slot_id=slot["slot_id"],
                         agent_id=agent["agent_id"],
                         status="cooldown" if should_cooldown else "failed",
-                        summary=(
-                            f"[{slot['role_name']}] 工具「{agent['display_name']}」执行失败：{last_error_msg}"
-                            + ("（已自动置入冷却并尝试备用工具顶班）" if should_cooldown else "")
-                        ),
+                        summary=f"[{slot['role_name']}] 工具「{agent['display_name']}」执行失败：{last_error_msg}{fail_suffix}",
                         duration_ms=exec_res.latency_ms,
                     )
 

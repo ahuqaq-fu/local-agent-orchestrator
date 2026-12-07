@@ -57,8 +57,20 @@
       message: "任务进度已更新，系统已自动同步最新状态",
     },
     {
-      pattern: /429|rate[_\s-]?limit|quota|cooldown|timeout|超时|限流|顶班|备用工具/i,
+      pattern: /429|rate[_\s-]?limit|quota|额度|限流/i,
       message: "当前主力工具额度已满，正在为您自动切换备用工具",
+    },
+    {
+      pattern: /timeout|超时/i,
+      message: "当前工具响应超时，已自动切换备用工具继续执行（非额度已满）",
+    },
+    {
+      pattern: /playwright|未安装|找不到指定的本地程序/i,
+      message: "当前网页端工具尚未安装 Playwright 依赖，已自动切换本地工具接力",
+    },
+    {
+      pattern: /cooldown|顶班|备用工具|fallback/i,
+      message: "当前工具本次执行未成功，已自动切换备用工具接力（可展开底层日志查看原因）",
     },
   ];
 

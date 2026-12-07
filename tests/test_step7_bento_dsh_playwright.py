@@ -312,6 +312,38 @@ class Step7BentoDshPlaywrightTests(unittest.IsolatedAsyncioTestCase):
         for sel_id in ('id="plDshCoordinatorSelect"', 'id="devDshCoordinatorSelect"'):
             self.assertIn(sel_id, html)
 
+        # 5) 验证静默防弹窗标志与精准错误映射（超时不再误报额度已满）
+        cli_src = (PROJECT_ROOT / "app" / "adapters" / "cli_mcp.py").read_text(encoding="utf-8")
+        copy_js = (fe_dir / "copy_mapping.js").read_text(encoding="utf-8")
+        self.assertIn("CREATE_NO_WINDOW", cli_src)
+        self.assertIn("creationflags", cli_src)
+        self.assertIn("GEMINI_CLI_TRUST_WORKSPACE", cli_src)
+        self.assertIn("当前工具响应超时，已自动切换备用工具继续执行（非额度已满）", copy_js)
+
+    async def test_5_win_cmd_multiline_uses_stdin_without_truncation(self) -> None:
+        """验证 Windows .cmd 脚本遇到多行提示词时自动走 stdin 完整传递，不被 cmd.exe 按换行截断。"""
+        if sys.platform != "win32":
+            return
+        py_echo = self.data_dir / "echo_stdin.py"
+        py_echo.write_text("import sys\nprint(sys.stdin.read())\n", encoding="utf-8")
+        cmd_script = self.data_dir / "mock_cli.cmd"
+        cmd_script.write_text(
+            f'@echo off\r\n"{sys.executable}" "{py_echo}"\r\n',
+            encoding="utf-8",
+        )
+        adapter = build_adapter(
+            "cli_mcp",
+            {
+                "command_path": str(cmd_script),
+                "args": ["--output-format", "text", "-p", "{prompt}"],
+                "timeout_sec": 15,
+            },
+        )
+        res = await adapter.execute("第一行系统设定", "第二行完整用户需求：南京溧水0857硕士")
+        self.assertTrue(res.ok, res.error_message)
+        self.assertIn("第一行系统设定", res.output)
+        self.assertIn("南京溧水0857硕士", res.output)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

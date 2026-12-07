@@ -145,7 +145,7 @@ BUILTIN_TOOL_POOL: list[dict[str, Any]] = [
         "endpoint_config": {
             "command_path": "agy",
             "args": ["--output-format", "text", "-p", "{prompt}"],
-            "timeout_sec": 180,
+            "timeout_sec": 300,
         },
         "capabilities": ["text", "reasoning", "coding", "desktop"],
     },

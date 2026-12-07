@@ -3,7 +3,7 @@
 
 #define MyAppName "流水线协同"
 #define MyAppEnName "LocalAgentOrchestrator"
-#define MyAppVersion "4.3.1"
+#define MyAppVersion "4.3.2"
 #define MyAppPublisher "流水线协同"
 #define MyAppExeName "LocalAgentOrchestrator.exe"
 
