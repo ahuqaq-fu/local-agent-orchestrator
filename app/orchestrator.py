@@ -72,6 +72,50 @@ class WorkflowOrchestrator:
         # 确保默认 4 步标准业务岗位就绪
         self.db.ensure_default_workflow_slots("default")
 
+    # -------- 启动自愈：收敛重启残留僵尸任务与失效冷却态 --------
+    def recover_stale_state_on_startup(self) -> dict[str, int]:
+        """进程启动时自动清理异常退出/重启遗留的僵尸任务与永久冷却工具，防止阻塞手机放行与调度。"""
+        recovered_tasks = 0
+        recovered_agents = 0
+
+        for agent in self.db.list_agents(status="cooldown"):
+            self.db.update_agent(agent["agent_id"], status="idle")
+            recovered_agents += 1
+
+        for row in self.db.list_task_envelopes(limit=100):
+            task_status = str(row.get("envelope", {}).get("task_status") or "")
+            if task_status in ("queued", "running", "waiting_approval"):
+                tid = row["task_id"]
+                new_env = {
+                    **row["envelope"],
+                    "task_status": "stopped",
+                    "summary": "软件已重启，上次未完成的任务已自动收口停止（可随时重新发起）",
+                }
+                self.db.update_envelope_cas_once(
+                    task_id=tid,
+                    expected_version=row["version"],
+                    envelope_data=new_env,
+                    current_slot_id=row.get("current_slot_id"),
+                    author_agent=row.get("author_agent"),
+                    lock_state="stopped",
+                )
+                self.db.add_execution_log(
+                    task_id=tid,
+                    slot_id=row.get("current_slot_id"),
+                    agent_id="system",
+                    status="stopped",
+                    summary="软件启动自检：上次退出时遗留的未完成任务已自动收口为停止态",
+                    duration_ms=0,
+                )
+                recovered_tasks += 1
+
+        if recovered_tasks:
+            try:
+                self.render_readonly_board()
+            except Exception:
+                pass
+        return {"recovered_tasks": recovered_tasks, "recovered_agents": recovered_agents}
+
     # -------- 冷却管理 --------
     def mark_agent_cooldown(
         self,
@@ -344,6 +388,17 @@ class WorkflowOrchestrator:
                 self.render_readonly_board()
             self.power_guard.release(tid)
             stopped_ids.append(tid)
+
+        if stopped_ids:
+            self.dsh.issue_directive(
+                task_id=stopped_ids[-1],
+                current_step=self.dsh.current_step,
+                action="stop",
+                next_role="已紧急停止",
+                assigned_tool=self.dsh.assigned_tool,
+                phone_notify=f"任务 {stopped_ids[-1]} 已被紧急停止",
+                total_steps=self.dsh.total_steps,
+            )
 
         return {
             "ok": True,
@@ -653,7 +708,7 @@ class WorkflowOrchestrator:
                     next_lock = "running"
                     next_task_status = "running"
 
-                needs_approval = bool(slot.get("require_approval")) and not will_finish
+                needs_approval = bool(slot.get("require_approval")) and not will_revise
                 if needs_approval:
                     next_lock = "waiting_approval"
                     next_task_status = "waiting_approval"
@@ -682,25 +737,6 @@ class WorkflowOrchestrator:
                 self.render_readonly_board()
 
                 prev_envelope = step_dict
-                if will_finish:
-                    self.dsh.issue_directive(
-                        task_id=task_id,
-                        current_step=int(slot["step_order"]),
-                        action="complete",
-                        next_role="done",
-                        assigned_tool=used_agent["display_name"],
-                        phone_notify=f"任务 {task_id} 已全部验收完成：{step_envelope.summary[:120]}",
-                        total_steps=len(slots),
-                    )
-                    if self.ntfy_service is not None:
-                        await self.ntfy_service.send_mobile_notification(
-                            title=f"任务已完成 · {slot['role_name']}",
-                            message=step_envelope.summary,
-                            task_id=task_id,
-                            include_actions=False,
-                            priority=3,
-                        )
-                    break
 
                 if needs_approval:
                     ev = asyncio.Event()
@@ -709,7 +745,7 @@ class WorkflowOrchestrator:
                         task_id=task_id,
                         current_step=int(slot["step_order"]),
                         action="wait_human",
-                        next_role=slots[next_slot_idx]["role_name"] if 0 <= next_slot_idx < len(slots) else slot["role_name"],
+                        next_role="待验收放行" if will_finish else (slots[next_slot_idx]["role_name"] if 0 <= next_slot_idx < len(slots) else slot["role_name"]),
                         assigned_tool=used_agent["display_name"],
                         phone_notify=f"步骤「{slot['role_name']}」已完成，等待手机发送「PIN + 放行」或点击放行按钮",
                         total_steps=len(slots),
@@ -738,15 +774,47 @@ class WorkflowOrchestrator:
                     if task_id in self._stop_requested:
                         break
 
-                    await self.update_envelope_cas(
-                        task_id,
-                        lambda cur: (
-                            {**cur["envelope"], "task_status": "running"},
-                            next_slot_id,
-                            cur["author_agent"],
-                            "running",
-                        ),
+                    if will_finish:
+                        await self.update_envelope_cas(
+                            task_id,
+                            lambda cur: (
+                                {**cur["envelope"], "task_status": "completed"},
+                                slot["slot_id"],
+                                used_agent["agent_id"],
+                                "completed",
+                            ),
+                        )
+                        self.render_readonly_board()
+                    else:
+                        await self.update_envelope_cas(
+                            task_id,
+                            lambda cur: (
+                                {**cur["envelope"], "task_status": "running"},
+                                next_slot_id,
+                                cur["author_agent"],
+                                "running",
+                            ),
+                        )
+
+                if will_finish:
+                    self.dsh.issue_directive(
+                        task_id=task_id,
+                        current_step=int(slot["step_order"]),
+                        action="complete",
+                        next_role="done",
+                        assigned_tool=used_agent["display_name"],
+                        phone_notify=f"任务 {task_id} 已全部验收完成：{step_envelope.summary[:120]}",
+                        total_steps=len(slots),
                     )
+                    if self.ntfy_service is not None:
+                        await self.ntfy_service.send_mobile_notification(
+                            title=f"任务已完成 · {slot['role_name']}",
+                            message=step_envelope.summary,
+                            task_id=task_id,
+                            include_actions=False,
+                            priority=3,
+                        )
+                    break
                     self.render_readonly_board()
 
                 slot_idx = next_slot_idx

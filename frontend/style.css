@@ -556,6 +556,17 @@ body {
   padding: 6px 10px;
   font-size: 12px;
   font-weight: 700;
+  color: var(--ink);
+  background: var(--surface);
+  border: 2px solid var(--ink);
+  border-radius: 10px;
+  box-shadow: var(--neu-inset);
+  cursor: pointer;
+  outline: none;
+}
+.dsh-switcher-row .neu-select:focus {
+  border-color: #0284c7;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.25);
 }
 
 .dsh-metrics-grid {

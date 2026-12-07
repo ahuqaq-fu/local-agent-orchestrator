@@ -320,6 +320,10 @@ class Step7BentoDshPlaywrightTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("GEMINI_CLI_TRUST_WORKSPACE", cli_src)
         self.assertIn("当前工具响应超时，已自动切换备用工具继续执行（非额度已满）", copy_js)
 
+        # 6) 验证 P0 前端回归：零未定义 escapeHtml、存在 FLIP.pulse
+        self.assertNotIn("escapeHtml(", js)
+        self.assertIn("pulse(target", flip_js)
+
     async def test_5_win_cmd_multiline_uses_stdin_without_truncation(self) -> None:
         """验证 Windows .cmd 脚本遇到多行提示词时自动走 stdin 完整传递，不被 cmd.exe 按换行截断。"""
         if sys.platform != "win32":
@@ -343,6 +347,123 @@ class Step7BentoDshPlaywrightTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res.ok, res.error_message)
         self.assertIn("第一行系统设定", res.output)
         self.assertIn("南京溧水0857硕士", res.output)
+
+    async def test_6_final_step_approval_gate_and_security_guards(self) -> None:
+        """验证 P0 第4步（最后一步）审批卡点生效、重启僵尸自愈、Host 护栏、skill_path 沙箱及 settings 脱敏。"""
+        import asyncio
+        import json
+        from app.adapters.base import BaseAdapter, ExecuteResult, TestResult
+
+        class _OkAdapter(BaseAdapter):
+            adapter_type = "official_api"
+
+            async def test_connection(self) -> TestResult:
+                return TestResult(ok=True, latency_ms=1, message="ok")
+
+            async def execute(self, system_prompt: str, user_prompt: str) -> ExecuteResult:
+                return ExecuteResult(
+                    ok=True,
+                    output=json.dumps(
+                        {
+                            "status": "success",
+                            "summary": "审查已通过",
+                            "deliverable": "最终成品",
+                            "next_action": "finish",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    latency_ms=2,
+                )
+
+        async def _mock_sender(_url: str, _payload: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True}
+
+        app = create_app(
+            data_dir=self.data_dir,
+            enable_ntfy_listener=False,
+            adapter_factory=lambda _a, _k: _OkAdapter({}),
+            ntfy_http_sender=_mock_sender,
+        )
+        app.state.db.create_agent(
+            agent_id="agent_mock_final",
+            display_name="模拟终审",
+            adapter_type="official_api",
+            endpoint_config={"base_url": "https://api.example.com/v1", "model_name": "m"},
+            capabilities=["text", "reasoning", "coding"],
+        )
+        app.state.db.replace_workflow_slots(
+            "default",
+            [
+                {
+                    "slot_id": "slot_only_final",
+                    "step_order": 1,
+                    "role_name": "审查员",
+                    "bound_agent_id": "agent_mock_final",
+                    "required_capabilities": ["coding"],
+                    "skill_path": "skills_builtin/04_reviewer_pro.md",
+                    "require_approval": True,
+                }
+            ],
+        )
+
+        # 1) 验证最后一步开启 require_approval=True 必先挂起 waiting_approval，放行后才 completed
+        rec = app.state.orchestrator.create_task(prompt="验证终审卡点")
+        tid = rec["task_id"]
+        runner = asyncio.create_task(app.state.orchestrator.run_task(tid))
+        for _ in range(50):
+            await asyncio.sleep(0.05)
+            cur = app.state.db.get_task_envelope(tid)
+            if cur and cur["envelope"].get("task_status") == "waiting_approval":
+                break
+        cur = app.state.db.get_task_envelope(tid)
+        self.assertEqual(cur["envelope"]["task_status"], "waiting_approval")
+        self.assertEqual(app.state.dsh.state, "waiting_approval")
+
+        await app.state.orchestrator.approve_task(tid)
+        final_detail = await asyncio.wait_for(runner, timeout=5)
+        self.assertEqual(final_detail["status"], "completed")
+        self.assertEqual(app.state.dsh.state, "completed")
+
+        # 2) 验证 Host 防 DNS Rebinding、skill_path 沙箱拦截与 /api/settings 不暴露 remote_pin
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:12450") as client:
+            r_evil = await client.get("/", headers={"Host": "evil.attacker.com"})
+            self.assertEqual(r_evil.status_code, 403)
+
+            token = await self._get_token(client)
+            headers = {"X-DSH-Token": token}
+
+            r_settings = await client.get("/api/settings", headers=headers)
+            self.assertEqual(r_settings.status_code, 200)
+            self.assertNotIn("remote_pin", r_settings.json().get("settings", {}))
+
+            r_bad_slot = await client.put(
+                "/api/workflows/slots",
+                headers=headers,
+                json={
+                    "flow_id": "default",
+                    "slots": [
+                        {
+                            "slot_id": "slot_evil",
+                            "step_order": 1,
+                            "role_name": "非法读取",
+                            "required_capabilities": ["text"],
+                            "skill_path": str(self.data_dir / ".dsh_security.json"),
+                            "require_approval": False,
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(r_bad_slot.status_code, 403)
+
+        # 3) 验证启动自愈：僵尸任务与残留 cooldown 工具自动收敛
+        stale = app.state.orchestrator.create_task(prompt="模拟异常退出遗留任务")
+        app.state.db.update_agent("agent_mock_final", status="cooldown")
+        recov = app.state.orchestrator.recover_stale_state_on_startup()
+        self.assertGreaterEqual(recov["recovered_tasks"], 1)
+        self.assertGreaterEqual(recov["recovered_agents"], 1)
+        self.assertEqual(app.state.db.get_task_envelope(stale["task_id"])["envelope"]["task_status"], "stopped")
+        self.assertEqual(app.state.db.get_agent("agent_mock_final")["status"], "idle")
 
 
 if __name__ == "__main__":

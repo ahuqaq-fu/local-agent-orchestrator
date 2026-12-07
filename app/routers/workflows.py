@@ -47,7 +47,16 @@ async def update_workflow_slots(
     request: Request,
 ) -> WorkflowResponse:
     db = _get_db(request)
+    extra_dirs = getattr(request.app.state, "extra_skill_dirs", None)
     raw_slots = [item.model_dump() for item in payload.slots]
+    for item in raw_slots:
+        sp = str(item.get("skill_path") or "").strip()
+        if sp:
+            if resolve_skill_path(sp, extra_dirs=extra_dirs) is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="安全拦截：步骤技能路径必须指向内置或用户技能目录中的有效 .md 文件",
+                )
     updated = db.replace_workflow_slots(payload.flow_id, raw_slots)
     return WorkflowResponse(
         flow_id=payload.flow_id,
@@ -69,21 +78,16 @@ async def get_available_skills(request: Request) -> dict[str, Any]:
 
 class SkillContentUpdateRequest(BaseModel):
     skill_path: str = Field(..., min_length=1)
-    content: str = Field(..., min_length=1)
+    content: str = Field(..., min_length=1, max_length=60000)
 
 
-def _ensure_safe_skill_file(skill_path: str, extra_dirs: list[Path] | None = None) -> Path:
-    resolved = resolve_skill_path(skill_path)
+def _ensure_safe_skill_file(skill_path: str, extra_dirs: list[Path] | None = None, *, for_write: bool = False) -> Path:
+    resolved = resolve_skill_path(skill_path, extra_dirs=extra_dirs)
     if resolved is None:
-        raise HTTPException(status_code=404, detail="找不到对应的岗位提示词文件")
-    allowed_roots = [SKILLS_BUILTIN_DIR.resolve(), *get_custom_skill_dirs(extra_dirs)]
-    for root in allowed_roots:
-        try:
-            resolved.relative_to(root)
-            return resolved
-        except ValueError:
-            continue
-    raise HTTPException(status_code=403, detail="安全拦截：仅允许读写内置或用户技能目录中的岗位提示词")
+        raise HTTPException(status_code=403, detail="安全拦截：仅允许访问内置或用户技能目录中的 .md 岗位提示词")
+    if for_write and resolved.name == "00_dsh_coordinator.md":
+        raise HTTPException(status_code=403, detail="权限拦截：内置全局协调员核心约束文件禁止覆写")
+    return resolved
 
 
 @router.get("/skill-content")
@@ -107,7 +111,7 @@ async def update_skill_content(
     request: Request,
 ) -> dict[str, Any]:
     extra_dirs = getattr(request.app.state, "extra_skill_dirs", None)
-    target = _ensure_safe_skill_file(payload.skill_path, extra_dirs)
+    target = _ensure_safe_skill_file(payload.skill_path, extra_dirs, for_write=True)
     target.write_text(payload.content, encoding="utf-8")
     return {
         "ok": True,

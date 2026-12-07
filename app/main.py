@@ -6,8 +6,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import FRONTEND_DIR, HOST, PORT, resolve_data_dir
@@ -47,11 +47,32 @@ def create_app(
 
     app = FastAPI(
         title="流水线协同",
-        version="4.3.2",
+        version="4.3.3",
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
     )
+
+    # 本地回环 Host/Origin 安全护栏：拦截非本地回环域名的 DNS Rebinding 访问
+    _ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+
+    @app.middleware("http")
+    async def _enforce_local_host_guard(request: Request, call_next):
+        raw_host = (request.headers.get("host") or "").strip().lower()
+        if raw_host:
+            host_only = raw_host.split(":", 1)[0] if not raw_host.startswith("[") else raw_host.split("]", 1)[0] + "]"
+            if host_only not in _ALLOWED_LOCAL_HOSTS:
+                return JSONResponse(status_code=403, content={"detail": "安全拦截：仅允许本机回环地址访问"})
+        origin = (request.headers.get("origin") or "").strip().lower()
+        if origin:
+            from urllib.parse import urlparse
+            orig_host = (urlparse(origin).hostname or "").lower()
+            if orig_host and orig_host not in ("127.0.0.1", "localhost", "::1"):
+                return JSONResponse(status_code=403, content={"detail": "安全拦截：禁止跨站 Origin 访问本地引擎"})
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        return response
 
     app.state.data_dir = resolved_data
     app.state.db = Database(resolved_data / "pipeline.db")
@@ -79,6 +100,7 @@ def create_app(
         power_guard=app.state.power_guard,
         dsh=app.state.dsh,
     )
+    orchestrator.recover_stale_state_on_startup()
     async def _remote_dispatch(prompt: str, extra: str) -> dict[str, object]:
         record = orchestrator.create_task(
             prompt=prompt,

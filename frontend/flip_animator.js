@@ -82,6 +82,9 @@
           return;
         }
 
+        if (typeof el.getAnimations === "function") {
+          el.getAnimations().forEach((anim) => anim.cancel());
+        }
         if (typeof el.animate === "function") {
           el.animate(
             [
@@ -100,6 +103,30 @@
       });
 
       this._firstRects.clear();
+    }
+
+    /**
+     * 硬件加速轻弹脉冲反馈（用于协调员切换、工具吸附等即时触感反馈）。
+     */
+    pulse(target, options = {}) {
+      const el = typeof target === "string" ? document.querySelector(target) : target;
+      if (!el || typeof el.animate !== "function") return;
+      if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        return;
+      }
+      const duration = options.duration || 260;
+      const easing = options.easing || DEFAULT_EASING;
+      if (typeof el.getAnimations === "function") {
+        el.getAnimations().forEach((anim) => anim.cancel());
+      }
+      el.animate(
+        [
+          { transform: "scale(1)" },
+          { transform: "scale(1.045)" },
+          { transform: "scale(1)" },
+        ],
+        { duration, easing }
+      );
     }
 
     /**

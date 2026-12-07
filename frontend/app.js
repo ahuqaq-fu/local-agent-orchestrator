@@ -55,7 +55,7 @@
   };
 
   const $ = (id) => document.getElementById(id);
-  const FLIP = window.flipAnimator || { capture: () => {}, play: () => {}, run: (_s, fn) => fn() };
+  const FLIP = window.flipAnimator || { capture: () => {}, play: () => {}, pulse: () => {}, run: (_s, fn) => fn() };
   const CM = window.COPY_MAPPING || {
     resolveNodeRole: (slot) => ({ title: (slot && slot.role_name) || "执行步骤", subtitle: "现场施工员（自动执行）", badge: "施工" }),
     mapStatus: (s) => String(s || "等待拆解"),
@@ -158,14 +158,14 @@
       { id: "builtin_dsh", label: "dsh（内置规则调度 · 零延迟推荐）" },
       ...(state.allAgents || []).map((a) => ({
         id: a.agent_id,
-        label: `${a.display_name}${a.is_enabled === false ? "（已停用）" : ""}`,
+        label: `${a.display_name}${a.status === "disabled" ? "（已停用）" : ""}`,
       })),
     ];
     ["plDshCoordinatorSelect", "devDshCoordinatorSelect"].forEach((selId) => {
       const sel = $(selId);
       if (!sel) return;
       sel.innerHTML = options
-        .map((opt) => `<option value="${escapeHtml(opt.id)}">${escapeHtml(opt.label)}</option>`)
+        .map((opt) => `<option value="${escHtml(opt.id)}">${escHtml(opt.label)}</option>`)
         .join("");
       sel.value = options.some((o) => o.id === activeId) ? activeId : "builtin_dsh";
     });
@@ -881,6 +881,7 @@
 
   async function refreshAgentsAndSlots() {
     await loadAgents();
+    renderCoordinatorSelectors();
     renderSlots(false);
     renderPipelineView();
   }

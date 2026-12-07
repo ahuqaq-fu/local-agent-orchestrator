@@ -107,12 +107,33 @@ def list_available_skills(
     return items
 
 
+def is_path_within_skill_roots(
+    candidate: Path,
+    *,
+    builtin_dir: Path | None = None,
+    extra_dirs: list[Path] | None = None,
+) -> bool:
+    """校验文件路径是否严格位于内置技能目录或合法用户技能目录内，且为 .md 文档。"""
+    resolved = candidate.resolve()
+    if resolved.suffix.lower() != ".md":
+        return False
+    allowed_roots = [(builtin_dir or SKILLS_BUILTIN_DIR).resolve(), *get_custom_skill_dirs(extra_dirs)]
+    for root in allowed_roots:
+        try:
+            resolved.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
 def resolve_skill_path(
     skill_path: str | Path | None,
     *,
     builtin_dir: Path | None = None,
+    extra_dirs: list[Path] | None = None,
 ) -> Path | None:
-    """安全解析技能文件路径（兼容内置相对路径与 Windows 中文/空格绝对路径）。"""
+    """安全解析技能文件路径（强制限制在内置/用户技能目录且仅允许 .md 文件，阻断任意本地文件读取）。"""
     if not skill_path:
         return None
     raw = str(skill_path).strip().strip('"').strip("'")
@@ -125,17 +146,19 @@ def resolve_skill_path(
     if normalized.startswith("skills_builtin/"):
         rel_name = normalized[len("skills_builtin/") :]
         cand = (b_dir / rel_name).resolve()
-        if cand.exists() and cand.is_file():
+        if cand.exists() and cand.is_file() and is_path_within_skill_roots(cand, builtin_dir=b_dir, extra_dirs=extra_dirs):
             return cand
 
     direct = Path(raw)
     if direct.is_absolute():
         resolved = direct.resolve()
-        return resolved if resolved.exists() and resolved.is_file() else None
+        if resolved.exists() and resolved.is_file() and is_path_within_skill_roots(resolved, builtin_dir=b_dir, extra_dirs=extra_dirs):
+            return resolved
+        return None
 
     for base in (b_dir, BASE_DIR):
         cand = (base / raw).resolve()
-        if cand.exists() and cand.is_file():
+        if cand.exists() and cand.is_file() and is_path_within_skill_roots(cand, builtin_dir=b_dir, extra_dirs=extra_dirs):
             return cand
     return None
 
