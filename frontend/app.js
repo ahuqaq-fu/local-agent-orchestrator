@@ -291,14 +291,39 @@
     }
   }
 
-  // -------- 统一远程安全 PIN 三端同步（流水线舱 / 安全网关舱 / 手机扫码弹窗） --------
+  // -------- 统一远程安全 PIN 三端同步（严格零硬编码：未设定时保持为空并展示安全锁定提示） --------
   function syncPinInputs(pinVal) {
     ["plPinInput", "gatewayPinInput", "ntfyPinInput"].forEach((id) => {
       const inp = $(id);
       if (inp && document.activeElement !== inp) {
-        inp.value = pinVal || "8848";
+        inp.value = pinVal || "";
+        inp.placeholder = pinVal ? "已设定个人 PIN（可随时覆盖修改）" : "请设定 4~32 位个人 PIN";
       }
     });
+  }
+
+  function renderPinSecurityStatus(info) {
+    if (!info) return;
+    const secState = info.security_state || (info.pin_configured ? "unlocked" : "unconfigured");
+    const secLabel = info.security_label || (info.pin_configured ? "PIN 已就绪 · 远程保护中" : "未设 PIN · 远程已安全锁定");
+    const cls = secState === "unlocked" ? "is-unlocked" : secState === "bruteforce_locked" ? "is-danger" : "is-locked";
+
+    const badge = $("gatewayPinStatusBadge");
+    if (badge) {
+      badge.textContent = secLabel;
+      badge.className = `pin-security-badge ${cls}`;
+    }
+    const banner = $("ntfyPinSecurityBanner");
+    if (banner) {
+      banner.className = `pin-security-banner ${cls}`;
+      if (secState === "unlocked") {
+        banner.textContent = "远程安全保护已开启：手机消息任意位置包含您设定的 PIN 即可遥控（改 PIN 后旧 PIN 立刻作废）。";
+      } else if (secState === "bruteforce_locked") {
+        banner.textContent = `防爆破锁定中（剩余 ${info.pin_lock_remaining_sec || 0} 秒）：检测到连续多次无效 PIN，可等待解锁或在下方重设新 PIN 立即解除。`;
+      } else {
+        banner.textContent = "尚未设定个人 PIN 码：远程遥控当前处于安全锁定态，请在下方自定义 4~32 位个人 PIN（禁止 1234/0000 等弱口令）后保存即可启用。";
+      }
+    }
   }
 
   async function saveRemotePinFrom(inputId) {
@@ -1028,14 +1053,16 @@
       bound_agent_id: s.bound_agent_id || null,
       required_capabilities: s.required_capabilities?.length ? s.required_capabilities : ["text"],
       skill_path: s.skill_path || null,
-      require_approval: Boolean(s.require_approval),
+      require_approval: Boolean(s.ask_popup ?? s.require_approval),
+      ask_popup: Boolean(s.ask_popup ?? s.require_approval),
+      timeout_skip_sec: Math.max(0, Math.min(3600, Number.isFinite(Number(s.timeout_skip_sec)) ? Number(s.timeout_skip_sec) : 180)),
     }));
     const res = await apiFetch("/api/workflows/slots", {
       method: "PUT",
       body: JSON.stringify({ flow_id: "default", slots: normalized }),
     });
     state.slots = res.slots || [];
-    if (showNotice) showToast("步骤排班与手机放行开关已保存至 SQLite", "success", 2600);
+    if (showNotice) showToast("步骤排班、弹窗询问与超时自动跳过已保存至 SQLite", "success", 2600);
   }
 
   async function loadWorkbenchData() {
@@ -1166,9 +1193,14 @@
 
               <div class="slot-approval-row">
                 <label class="approval-toggle">
-                  <input type="checkbox" data-field="require_approval" ${slot.require_approval ? "checked" : ""} />
-                  <span>完成后需手机确认放行</span>
+                  <input type="checkbox" data-field="require_approval" ${(slot.ask_popup ?? slot.require_approval) ? "checked" : ""} />
+                  <span>完成后需手机确认放行（推送 3 按钮弹窗）</span>
                 </label>
+                <div class="slot-timeout-box" title="开启弹窗询问时，超过该秒数未点按钮将自动跳过继续推进；填 0 表示不自动跳过">
+                  <span class="timeout-label">超时跳过</span>
+                  <input type="number" min="0" max="3600" step="10" class="neu-input neu-input-xs" data-field="timeout_skip_sec" value="${Number.isFinite(Number(slot.timeout_skip_sec)) ? Number(slot.timeout_skip_sec) : 180}" />
+                  <span class="timeout-unit">秒</span>
+                </div>
                 <div class="mini-btn-group">
                   <button type="button" class="btn-neo btn-neo-soft btn-xs" data-move="up" ${idx === 0 ? "disabled" : ""}>前移</button>
                   <button type="button" class="btn-neo btn-neo-soft btn-xs" data-move="down" ${idx === state.slots.length - 1 ? "disabled" : ""}>后移</button>
@@ -1307,9 +1339,20 @@
 
       card.querySelector('[data-field="require_approval"]').addEventListener("change", async (e) => {
         state.slots[idx].require_approval = e.target.checked;
+        state.slots[idx].ask_popup = e.target.checked;
         renderSlots(false);
         await saveSlotsSilently(false).catch(() => {});
       });
+
+      const timeoutInp = card.querySelector('[data-field="timeout_skip_sec"]');
+      if (timeoutInp) {
+        timeoutInp.addEventListener("change", async (e) => {
+          const val = Math.max(0, Math.min(3600, parseInt(e.target.value, 10) || 0));
+          e.target.value = String(val);
+          state.slots[idx].timeout_skip_sec = val;
+          await saveSlotsSilently(false).catch(() => {});
+        });
+      }
 
       card.querySelectorAll(".slot-cap-chip input").forEach((chk) => {
         chk.addEventListener("change", async () => {
@@ -1837,9 +1880,16 @@
     if ($("cmdUrlPreview")) $("cmdUrlPreview").textContent = info.in_https_url || "";
     $("openNtfyAppLink").href = info.deep_link || "#";
     $("ntfyMaskedTopic").textContent = info.out_topic_masked || info.out_topic || "";
-    syncPinInputs(info.remote_pin || "8848");
-    if ($("ntfyServerInput").value.trim() !== (info.server_url || "")) {
+    syncPinInputs(info.remote_pin || "");
+    renderPinSecurityStatus(info);
+    if ($("ntfyServerInput") && document.activeElement !== $("ntfyServerInput") && $("ntfyServerInput").value.trim() !== (info.server_url || "")) {
       $("ntfyServerInput").value = info.server_url || "https://ntfy.sh";
+    }
+    if ($("ntfyOutTopicInput") && document.activeElement !== $("ntfyOutTopicInput")) {
+      $("ntfyOutTopicInput").value = info.out_topic || "";
+    }
+    if ($("ntfyInTopicInput") && document.activeElement !== $("ntfyInTopicInput")) {
+      $("ntfyInTopicInput").value = info.in_topic || "";
     }
     $("ntfyListenerStatus").textContent = info.listener_connected ? "连接状态：已连接" : info.listener_running ? "连接状态：重连中..." : "连接状态：就绪";
 
@@ -1915,24 +1965,82 @@
     });
     $("saveNtfyServerBtn").addEventListener("click", async () => {
       const serverUrl = $("ntfyServerInput").value.trim();
+      const outTopic = ($("ntfyOutTopicInput")?.value || "").trim();
+      const inTopic = ($("ntfyInTopicInput")?.value || "").trim();
       if (!serverUrl) return;
-      const info = await apiFetch("/api/ntfy/config", { method: "PUT", body: JSON.stringify({ server_url: serverUrl }) });
-      renderNtfyPairing(info);
-      showToast("服务器地址已更新", "success");
+      try {
+        const payload = { server_url: serverUrl };
+        if (outTopic) payload.out_topic = outTopic;
+        if (inTopic) payload.in_topic = inTopic;
+        const info = await apiFetch("/api/ntfy/config", { method: "PUT", body: JSON.stringify(payload) });
+        renderNtfyPairing(info);
+        showToast("ntfy 服务器与收发频道配置已保存生效", "success");
+      } catch (err) {
+        showToast(`保存失败：${err.message}`, "error", 4200);
+      }
     });
-    $("sendNtfyTestBtn").addEventListener("click", async () => {
-      const btn = $("sendNtfyTestBtn");
+    const runTestPush = async (btn, defaultText) => {
+      if (!btn) return;
       btn.disabled = true;
       btn.textContent = "发送中...";
       try {
         const res = await apiFetch("/api/ntfy/test", { method: "POST" });
-        showToast(res.ok ? "测试通知已发送，可在手机上点击放行按钮或发「PIN + 放行」测试" : res.message || "发送失败", res.ok ? "success" : "error", 4800);
+        showToast(res.ok ? "测试通知已推送至手机（含场景 3 按钮，未设 PIN 时自动锁定按钮）" : res.message || "发送失败", res.ok ? "success" : "error", 4800);
         if (res.pairing) renderNtfyPairing(res.pairing);
+      } catch (err) {
+        showToast(`测试推送失败：${err.message}`, "error", 4200);
       } finally {
         btn.disabled = false;
-        btn.textContent = "发送测试通知";
+        btn.textContent = defaultText;
       }
-    });
+    };
+    $("sendNtfyTestBtn").addEventListener("click", () => runTestPush($("sendNtfyTestBtn"), "发送测试通知"));
+    if ($("gatewayTestPushBtn")) {
+      $("gatewayTestPushBtn").addEventListener("click", () => runTestPush($("gatewayTestPushBtn"), "测试推送"));
+    }
+
+    // 加载并渲染四类远程指令速查表（支持点击任意指令一键复制）
+    const loadRemoteCheatsheet = async () => {
+      const box = $("remoteCmdCheatsheet");
+      if (!box) return;
+      try {
+        const res = await apiFetch("/api/ntfy/commands");
+        const groups = res.groups || [];
+        box.innerHTML = groups
+          .map(
+            (g) => `
+            <div class="cheatsheet-group">
+              <div class="cheatsheet-group-head"><span class="neo-badge badge-${escHtml(g.badge || "sky")}">${escHtml(g.category)}</span></div>
+              <div class="cheatsheet-list">
+                ${(g.commands || [])
+                  .map(
+                    (c) => `
+                  <button type="button" class="cheatsheet-item" data-copy-cmd="${escHtml(c.cmd)}" title="点击复制指令示例">
+                    <code class="cheatsheet-cmd">${escHtml(c.cmd)}</code>
+                    <span class="cheatsheet-desc">${escHtml(c.desc)}</span>
+                  </button>`
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          )
+          .join("");
+        box.querySelectorAll("[data-copy-cmd]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const cmd = btn.dataset.copyCmd || "";
+            const pin = state.ntfyPairing?.remote_pin || "你的PIN";
+            const text = `${pin} ${cmd}`;
+            try {
+              await navigator.clipboard.writeText(text);
+              showToast(`已复制指令：${text}`, "success", 2600);
+            } catch {
+              showToast(`请手动复制：${text}`, "info", 3200);
+            }
+          });
+        });
+      } catch {}
+    };
+    loadRemoteCheatsheet();
 
     // 绑定三处远程安全 PIN 控制栏
     bindPinBar("plPinInput", "plTogglePinBtn", "plSavePinBtn");

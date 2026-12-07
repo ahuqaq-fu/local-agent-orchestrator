@@ -141,11 +141,12 @@ class Step6DualViewAndSettingsTests(unittest.IsolatedAsyncioTestCase):
             token = await self._get_token(client)
             headers = {"X-DSH-Token": token}
 
-            # 1. 默认 PIN 为 8848，且三张二维码均为合法 SVG XML
+            # 1. 零硬编码原则：首次启动未设 PIN（安全锁定态），且三张二维码均为合法 SVG XML
             r_pair = await client.get("/api/ntfy/pairing", headers=headers)
             self.assertEqual(r_pair.status_code, 200)
             info = r_pair.json()
-            self.assertEqual(info["remote_pin"], "8848")
+            self.assertEqual(info["remote_pin"], "")
+            self.assertFalse(info["pin_configured"])
             for k in ("https_qr", "deep_link_qr", "in_qr"):
                 raw = base64.b64decode(info[k].split(",", 1)[1])
                 root = ET.fromstring(raw)

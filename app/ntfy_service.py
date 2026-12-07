@@ -20,14 +20,61 @@ from urllib.parse import urlparse
 import httpx
 
 from app.database import Database
+from app.remote_commands import (
+    MAX_NTFY_ATTACHMENT_BYTES,
+    ParsedRemoteCommand,
+    parse_remote_command,
+)
 
 logger = logging.getLogger(__name__)
 
 COMMAND_TTL_SECONDS = 15 * 60  # 15 分钟指令有效期
 BACKOFF_STEPS = (2.0, 5.0, 15.0)
-DEFAULT_REMOTE_PIN = "8848"
+PIN_MAX_FAILURES = 5  # 连续输错 5 次触发防暴力破解锁定
+PIN_LOCKOUT_SECONDS = 300  # 锁定时长 5 分钟
+WEAK_PINS: frozenset[str] = frozenset(
+    {"0000", "1111", "1234", "2222", "6666", "8848", "8888", "9999", "000000", "123456", "admin", "password"}
+)
+
+# 场景化动态 3 按钮映射表（前 2 个为当前最相关动作，第 3 个固定为「跳过」）
+SCENE_BUTTON_MAP: dict[str, tuple[tuple[str, str], tuple[str, str], tuple[str, str]]] = {
+    "checkpoint_mid": (
+        ("汇报现有成果", "汇报现有成果"),
+        ("严格审查", "严格审查"),
+        ("跳过", "跳过"),
+    ),
+    "checkpoint_final": (
+        ("确认归档", "确认归档"),
+        ("发我原件", "发我原件"),
+        ("跳过", "跳过"),
+    ),
+    "brief_report": (
+        ("确认归档", "确认归档"),
+        ("重做本步", "重做本步"),
+        ("跳过", "跳过"),
+    ),
+    "error_alert": (
+        ("重做本步", "重做本步"),
+        ("交给Antigravity", "交给Antigravity"),
+        ("跳过", "跳过"),
+    ),
+    "test_ping": (
+        ("汇报现有成果", "汇报现有成果"),
+        ("状态", "状态"),
+        ("跳过", "跳过"),
+    ),
+}
 
 HttpSender = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
+AttachmentSender = Callable[[str, bytes, dict[str, str]], Awaitable[dict[str, Any]]]
+RemoteCommandHandler = Callable[[ParsedRemoteCommand, str], Awaitable[dict[str, Any]]]
+
+
+def _validate_topic_name(topic: str, label: str) -> str:
+    clean = str(topic or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", clean):
+        raise ValueError(f"{label}仅允许 4~64 位英文字母、数字、横线或下划线")
+    return clean
 
 
 def _mask_topic(topic: str) -> str:
@@ -132,7 +179,9 @@ class NtfyService:
         on_approve: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
         on_stop: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
         on_dispatch: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
+        on_remote_command: RemoteCommandHandler | None = None,
         http_sender: HttpSender | None = None,
+        attachment_sender: AttachmentSender | None = None,
     ) -> None:
         self.data_dir = Path(data_dir).resolve()
         self.config_path = self.data_dir / "ntfy_config.json"
@@ -140,13 +189,16 @@ class NtfyService:
         self.on_approve = on_approve
         self.on_stop = on_stop
         self.on_dispatch = on_dispatch
+        self.on_remote_command = on_remote_command
         self.http_sender = http_sender
+        self.attachment_sender = attachment_sender
 
         self._config: dict[str, Any] = self._load_or_init_config()
         self._listener_task: asyncio.Task[Any] | None = None
         self._stop_event: asyncio.Event | None = None
         self._listener_connected: bool = False
         self._listener_error: str = ""
+        self._last_sse_id: str = ""
         self._last_command_feedback: dict[str, Any] | None = None
         self._intercepted_count: int = 0
 
@@ -198,20 +250,91 @@ class NtfyService:
         return dict(self._config)
 
     def get_remote_pin(self) -> str:
-        """从本地 SQLite settings 表读取远程安全 PIN（默认 8848）。"""
-        pin = self.db.get_setting("remote_pin", DEFAULT_REMOTE_PIN)
-        return (pin or DEFAULT_REMOTE_PIN).strip()
+        """从本地 SQLite user_settings 表读取使用者自主设定的远程安全 PIN（未设返回空串，严禁硬编码默认 PIN）。"""
+        pin = self.db.get_user_setting("remote_pin", "")
+        return (pin or "").strip()
+
+    def is_pin_configured(self) -> bool:
+        return bool(self.get_remote_pin())
+
+    def get_pin_lock_state(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        """查询防暴力破解锁定状态。"""
+        now = time.time() if now_ts is None else float(now_ts)
+        raw_until = self.db.get_user_setting("pin_locked_until", "0") or "0"
+        raw_fails = self.db.get_user_setting("pin_fail_count", "0") or "0"
+        try:
+            locked_until = float(raw_until)
+        except ValueError:
+            locked_until = 0.0
+        try:
+            fail_count = int(raw_fails)
+        except ValueError:
+            fail_count = 0
+
+        remaining = max(0, int(locked_until - now))
+        locked = remaining > 0
+        if not locked and locked_until > 0:
+            self.db.set_user_setting("pin_locked_until", "0")
+            self.db.set_user_setting("pin_fail_count", "0")
+            fail_count = 0
+
+        pin_set = self.is_pin_configured()
+        if not pin_set:
+            sec_state = "unconfigured"
+            sec_label = "未设 PIN · 远程已安全锁定"
+        elif locked:
+            sec_state = "bruteforce_locked"
+            sec_label = f"防爆破锁定中（剩余 {remaining}s）"
+        else:
+            sec_state = "unlocked"
+            sec_label = "PIN 已就绪 · 远程保护中"
+
+        return {
+            "pin_configured": pin_set,
+            "pin_locked": locked,
+            "pin_lock_remaining_sec": remaining,
+            "pin_fail_count": fail_count,
+            "security_state": sec_state,
+            "security_label": sec_label,
+        }
 
     def set_remote_pin(self, new_pin: str) -> str:
-        """校验并持久化保存新的远程安全 PIN（至少 4 位）。"""
+        """校验并持久化保存新的远程安全 PIN（禁止弱口令与空格；保存即刻生效，旧 PIN 立刻作废）。"""
         clean = str(new_pin or "").strip()
-        if len(clean) < 4:
-            raise ValueError("为了防止误触发，远程安全 PIN 至少需要设置 4 位字符或数字")
-        self.db.set_setting("remote_pin", clean)
+        if len(clean) < 4 or len(clean) > 32:
+            raise ValueError("远程安全 PIN 长度须为 4~32 位字符或数字")
+        if any(ch.isspace() for ch in clean):
+            raise ValueError("远程安全 PIN 不能包含空格或换行符")
+        if clean.lower() in WEAK_PINS or len(set(clean)) == 1:
+            raise ValueError("该 PIN 过于简单（如连续/重复数字或常见弱口令），请设定更具个人辨识度的 PIN")
+        self.db.set_user_setting("remote_pin", clean)
+        self.db.set_user_setting("pin_fail_count", "0")
+        self.db.set_user_setting("pin_locked_until", "0")
         return clean
 
+    def _record_pin_failure(self, *, now_ts: float | None = None) -> tuple[int, bool]:
+        now = time.time() if now_ts is None else float(now_ts)
+        raw_fails = self.db.get_user_setting("pin_fail_count", "0") or "0"
+        try:
+            fails = int(raw_fails) + 1
+        except ValueError:
+            fails = 1
+        self.db.set_user_setting("pin_fail_count", str(fails))
+        triggered_lock = False
+        if fails >= PIN_MAX_FAILURES:
+            self.db.set_user_setting("pin_locked_until", str(now + PIN_LOCKOUT_SECONDS))
+            triggered_lock = True
+        return fails, triggered_lock
+
+    def _reset_pin_failures(self) -> None:
+        self.db.set_user_setting("pin_fail_count", "0")
+        self.db.set_user_setting("pin_locked_until", "0")
+
     def verify_and_clean_pin(self, raw_msg: str) -> tuple[bool, str]:
-        """校验消息任意位置是否包含当前 PIN 码，通过后仅剔除一次 PIN 并清理多余空格。"""
+        """校验消息任意位置是否包含用户当前有效 PIN 码，通过后仅剔除一次 PIN 并清理多余空格。"""
+        lock_state = self.get_pin_lock_state()
+        if not lock_state["pin_configured"] or lock_state["pin_locked"]:
+            return False, ""
         current_pin = self.get_remote_pin()
         text = str(raw_msg or "").strip()
         if not current_pin or not text:
@@ -223,7 +346,7 @@ class NtfyService:
         return False, ""
 
     def get_pairing_info(self) -> dict[str, Any]:
-        """返回双模式配对链接、手机发指令频道链接、纯本地高清二维码、远程 PIN 及监听状态。"""
+        """返回双模式配对链接、手机发指令频道链接、纯本地高清二维码、远程 PIN 安全状态及监听状态。"""
         server_url = self._config["server_url"].rstrip("/")
         out_topic = self._config["out_topic"]
         in_topic = self._config["in_topic"]
@@ -236,6 +359,7 @@ class NtfyService:
         deep_link = f"ntfy://{host_without_scheme}/{out_topic}?display=AI工作台"
         in_https_url = f"{server_url}/{in_topic}"
         in_deep_link = f"ntfy://{host_without_scheme}/{in_topic}?display=AI发令频道"
+        pin_lock = self.get_pin_lock_state()
 
         return {
             "enabled": bool(self._config.get("enabled", True)),
@@ -252,6 +376,7 @@ class NtfyService:
             "in_deep_link": in_deep_link,
             "in_qr": generate_offline_qr_data_url(in_https_url),
             "remote_pin": self.get_remote_pin(),
+            **pin_lock,
             "listener_running": bool(self._listener_task and not self._listener_task.done()),
             "listener_connected": self._listener_connected,
             "listener_error": self._listener_error,
@@ -264,12 +389,20 @@ class NtfyService:
         *,
         server_url: str | None = None,
         enabled: bool | None = None,
+        out_topic: str | None = None,
+        in_topic: str | None = None,
     ) -> dict[str, Any]:
         next_cfg = dict(self._config)
         if server_url is not None:
             next_cfg["server_url"] = _normalize_server_url(server_url)
         if enabled is not None:
             next_cfg["enabled"] = bool(enabled)
+        if out_topic is not None and str(out_topic).strip():
+            next_cfg["out_topic"] = _validate_topic_name(out_topic, "汇报推送频道名")
+        if in_topic is not None and str(in_topic).strip():
+            next_cfg["in_topic"] = _validate_topic_name(in_topic, "指令接收频道名")
+        if next_cfg["out_topic"] == next_cfg["in_topic"]:
+            raise ValueError("汇报频道与指令频道不能同名，否则会产生通知回环")
         next_cfg["updated_at"] = datetime.now(timezone.utc).isoformat()
         self._config = next_cfg
         self._save_config(next_cfg)
@@ -290,6 +423,46 @@ class NtfyService:
         await self._restart_listener_if_running()
         return self.get_pairing_info()
 
+    def build_scene_actions(
+        self,
+        *,
+        scene: str = "checkpoint_mid",
+        in_url: str,
+        custom_buttons: list[tuple[str, str]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        根据当前场景动态组装最多 3 个 http 动作按钮（前 2 个最相关 + 第 3 个固定为「跳过」）：
+        - 实时读取使用者当前设定的 PIN 码拼入 body；
+        - 统一开启 clear=True（点击即消）与 UTF-8 编码，兼容全平台 iOS/Android ntfy 客户端。
+        """
+        current_pin = self.get_remote_pin()
+        if not current_pin:
+            # 零硬编码安全锁定：未设定 PIN 时不生成可执行按钮，防止裸奔遥控
+            return []
+
+        raw_buttons: list[tuple[str, str]]
+        if custom_buttons:
+            trimmed = list(custom_buttons[:2])
+            trimmed.append(("跳过", "跳过"))
+            raw_buttons = trimmed[:3]
+        else:
+            raw_buttons = list(SCENE_BUTTON_MAP.get(scene, SCENE_BUTTON_MAP["checkpoint_mid"]))[:3]
+
+        actions: list[dict[str, Any]] = []
+        for label, cmd_word in raw_buttons:
+            actions.append(
+                {
+                    "action": "http",
+                    "label": str(label)[:24],
+                    "url": in_url,
+                    "method": "POST",
+                    "headers": {"Content-Type": "text/plain; charset=utf-8"},
+                    "body": f"{current_pin} {cmd_word}",
+                    "clear": True,
+                }
+            )
+        return actions
+
     def build_notification_payload(
         self,
         *,
@@ -297,17 +470,20 @@ class NtfyService:
         message: str,
         task_id: str = "",
         include_actions: bool = True,
+        scene: str = "checkpoint_mid",
+        custom_buttons: list[tuple[str, str]] | None = None,
         priority: int = 4,
+        max_len: int = 1200,
     ) -> dict[str, Any]:
-        """组装发送至 ntfy 的 JSON 通知体（摘要限 300 字，自动附带双原生 HTTP 按钮）。"""
+        """组装发送至 ntfy 的 UTF-8 JSON 通知体（支持场景化动态 3 按钮弹窗与 <=1200 字简报正文）。"""
         server_url = self._config["server_url"].rstrip("/")
         out_topic = self._config["out_topic"]
         in_topic = self._config["in_topic"]
         in_url = f"{server_url}/{in_topic}"
 
         clean_msg = str(message or "").strip()
-        if len(clean_msg) > 300:
-            clean_msg = clean_msg[:297] + "..."
+        if len(clean_msg) > max_len:
+            clean_msg = clean_msg[: max_len - 3] + "..."
 
         payload: dict[str, Any] = {
             "topic": out_topic,
@@ -317,45 +493,13 @@ class NtfyService:
         }
 
         if include_actions:
-            now_ts = int(time.time())
-            approve_body = json.dumps(
-                {
-                    "cmd_id": str(uuid.uuid4()),
-                    "action": "approve",
-                    "task_id": task_id,
-                    "ts": now_ts,
-                },
-                ensure_ascii=False,
+            actions = self.build_scene_actions(
+                scene=scene,
+                in_url=in_url,
+                custom_buttons=custom_buttons,
             )
-            stop_body = json.dumps(
-                {
-                    "cmd_id": str(uuid.uuid4()),
-                    "action": "stop",
-                    "task_id": task_id,
-                    "ts": now_ts,
-                },
-                ensure_ascii=False,
-            )
-            payload["actions"] = [
-                {
-                    "action": "http",
-                    "label": "放行下一步",
-                    "url": in_url,
-                    "method": "POST",
-                    "headers": {"Content-Type": "application/json"},
-                    "body": approve_body,
-                    "clear": False,
-                },
-                {
-                    "action": "http",
-                    "label": "立即停止",
-                    "url": in_url,
-                    "method": "POST",
-                    "headers": {"Content-Type": "application/json"},
-                    "body": stop_body,
-                    "clear": False,
-                },
-            ]
+            if actions:
+                payload["actions"] = actions
         return payload
 
     async def send_mobile_notification(
@@ -365,9 +509,12 @@ class NtfyService:
         message: str,
         task_id: str = "",
         include_actions: bool = True,
+        scene: str = "checkpoint_mid",
+        custom_buttons: list[tuple[str, str]] | None = None,
         priority: int = 4,
+        max_len: int = 1200,
     ) -> dict[str, Any]:
-        """电脑 -> 手机：推送带原生控制按钮的进度通知。"""
+        """电脑 -> 手机：推送 UTF-8 兼容的进度通知或场景化 3 按钮弹窗。"""
         if not self._config.get("enabled", True):
             return {"ok": False, "skipped": True, "message": "手机遥控推送当前已关闭"}
 
@@ -377,18 +524,23 @@ class NtfyService:
             message=message,
             task_id=task_id,
             include_actions=include_actions,
+            scene=scene,
+            custom_buttons=custom_buttons,
             priority=priority,
+            max_len=max_len,
         )
 
         if self.http_sender is not None:
             return await self.http_sender(server_url, payload)
 
         try:
+            # 显式 ensure_ascii=False + UTF-8 bytes，确保带中文按钮的 JSON 在各平台 ntfy 服务端零乱码
+            encoded_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             async with httpx.AsyncClient(timeout=12.0) as client:
                 resp = await client.post(
                     server_url,
-                    json=payload,
-                    headers={"Content-Type": "application/json"},
+                    content=encoded_body,
+                    headers={"Content-Type": "application/json; charset=utf-8"},
                 )
             if resp.status_code >= 400:
                 return {
@@ -401,6 +553,7 @@ class NtfyService:
                 "status_code": resp.status_code,
                 "message": "已成功推送通知到手机",
                 "topic": self._config["out_topic"],
+                "actions_count": len(payload.get("actions") or []),
             }
         except Exception as exc:
             logger.warning("发送 ntfy 通知失败: %s", exc)
@@ -408,6 +561,64 @@ class NtfyService:
                 "ok": False,
                 "message": f"无法连接到 ntfy 服务器（{exc.__class__.__name__}），请检查网络或自定义地址",
             }
+
+    async def send_file_attachment(
+        self,
+        *,
+        file_path: Path,
+        title: str,
+        message: str = "",
+    ) -> dict[str, Any]:
+        """电脑 -> 手机：当打包产物小于 15 MB 时通过 ntfy 原生附件直传手机。"""
+        if not self._config.get("enabled", True):
+            return {"ok": False, "skipped": True, "message": "手机推送当前已关闭"}
+        target = Path(file_path)
+        if not target.exists() or not target.is_file():
+            return {"ok": False, "message": f"找不到待发送的产物文件：{target}"}
+
+        size_bytes = target.stat().st_size
+        if size_bytes >= MAX_NTFY_ATTACHMENT_BYTES:
+            mb = size_bytes / (1024 * 1024)
+            return {
+                "ok": False,
+                "oversize": True,
+                "size_bytes": size_bytes,
+                "message": f"成果压缩包体积 {mb:.2f} MB（已超过 15 MB 手机直传上限），请直接在电脑目录查看：{target}",
+            }
+
+        server_url = self._config["server_url"].rstrip("/")
+        out_topic = self._config["out_topic"]
+        upload_url = f"{server_url}/{out_topic}"
+        safe_ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", target.name).strip("_") or "artifacts.zip"
+        # HTTP 头按 RFC 2047/ASCII 安全编码，避免 httpx 因中文标题报 UnicodeEncodeError
+        safe_title_hdr = f"=?utf-8?b?{base64.b64encode(title.encode('utf-8')).decode('ascii')}?="
+        headers = {
+            "Filename": safe_ascii_name,
+            "Title": safe_title_hdr,
+            "Priority": "4",
+        }
+        if message:
+            headers["Message"] = f"=?utf-8?b?{base64.b64encode(message[:200].encode('utf-8')).decode('ascii')}?="
+
+        raw_bytes = target.read_bytes()
+        if self.attachment_sender is not None:
+            return await self.attachment_sender(upload_url, raw_bytes, headers)
+
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.put(upload_url, content=raw_bytes, headers=headers)
+            if resp.status_code >= 400:
+                return {"ok": False, "status_code": resp.status_code, "message": f"附件直传失败（HTTP {resp.status_code}）"}
+            return {
+                "ok": True,
+                "status_code": resp.status_code,
+                "size_bytes": size_bytes,
+                "filename": safe_ascii_name,
+                "message": f"已将成果压缩包（{size_bytes / 1024:.1f} KB）直传至手机",
+            }
+        except Exception as exc:
+            logger.warning("ntfy 附件直传失败: %s", exc)
+            return {"ok": False, "message": f"附件直传失败（{exc.__class__.__name__}），原件已保存在：{target}"}
 
     async def process_incoming_command(
         self,
@@ -501,24 +712,58 @@ class NtfyService:
         message_id: str | None = None,
     ) -> dict[str, Any]:
         """
-        处理手机 ntfy 发来的纯文本远程指令（任意位置携带安全 PIN）：
-        1. 若剔除 PIN 后为「放行 / OK / 批准 / 同意 / 继续」-> 自动解锁当前卡点等待审批的任务；
-        2. 若剔除 PIN 后为「停止 / STOP / 取消」-> 立即强停当前运行中任务；
-        3. 其他非空文本 -> 支持用 | 分隔主需求与补充要求，自动创建并启动多 Agent 流水线。
+        处理手机 ntfy 发来的纯文本及动态 3 按钮远程指令（任意位置携带用户自主设定的安全 PIN）：
+        - 未设定 PIN 时处于安全锁定态，一律拦截；
+        - 连续 5 次输错 PIN 自动触发 5 分钟防爆破冷却锁定并告警；
+        - 校验通过后剥离 PIN，交由全量 4 大类远程指令路由器执行。
         """
+        lock_state = self.get_pin_lock_state()
+        if not lock_state["pin_configured"]:
+            self._intercepted_count += 1
+            return {
+                "accepted": False,
+                "reason": "pin_not_configured",
+                "message": "安全锁定：尚未在桌面端设定个人 PIN 码，已拒绝所有远程遥控指令",
+            }
+        if lock_state["pin_locked"]:
+            self._intercepted_count += 1
+            return {
+                "accepted": False,
+                "reason": "pin_locked",
+                "remaining_sec": lock_state["pin_lock_remaining_sec"],
+                "message": f"防爆破安全锁定中（剩余 {lock_state['pin_lock_remaining_sec']} 秒），请稍后再试或在桌面端重设 PIN",
+            }
+
         ok_pin, clean_text = self.verify_and_clean_pin(raw_msg)
         if not ok_pin:
             self._intercepted_count += 1
-            logger.info("[安全拦截] 收到无有效 PIN 码的远程消息，已丢弃（累计拦截 %d 次）", self._intercepted_count)
+            fails, triggered_lock = self._record_pin_failure()
+            logger.info("[安全拦截] 收到无效 PIN 远程消息（连续失败 %d/%d 次）", fails, PIN_MAX_FAILURES)
+            if triggered_lock:
+                try:
+                    await self.send_mobile_notification(
+                        title="⚠️ 远程安全锁定告警",
+                        message=f"检测到连续 {PIN_MAX_FAILURES} 次无效 PIN 尝试，远程遥控已自动锁定 {PIN_LOCKOUT_SECONDS // 60} 分钟。如需立即解除请在电脑端重新保存 PIN。",
+                        include_actions=False,
+                        priority=5,
+                    )
+                except Exception:
+                    pass
+                return {
+                    "accepted": False,
+                    "reason": "pin_locked",
+                    "fail_count": fails,
+                    "message": f"连续 {PIN_MAX_FAILURES} 次输错 PIN，远程遥控已安全锁定 {PIN_LOCKOUT_SECONDS // 60} 分钟",
+                }
             return {
                 "accepted": False,
                 "reason": "invalid_pin",
-                "message": "安全拦截：消息未包含有效的远程安全 PIN，已丢弃",
+                "fail_count": fails,
+                "message": f"安全拦截：消息未包含有效的远程安全 PIN（已连续失败 {fails}/{PIN_MAX_FAILURES} 次）",
             }
 
-        norm_cmd = clean_text.strip().lower().strip("！!。.，, ")
-        approve_keywords = {"放行", "ok", "okay", "批准", "同意", "继续", "approve", "放行下一步", "拍板", "拍板放行"}
-        stop_keywords = {"停止", "stop", "取消", "紧急停止", "立即停止", "中止"}
+        # PIN 校验通过 -> 清零防爆破计数
+        self._reset_pin_failures()
 
         cmd_id = (
             f"txt_{message_id}"
@@ -526,61 +771,44 @@ class NtfyService:
             else f"txt_{hashlib.sha256(f'{raw_msg}:{int(time.time() // 10)}'.encode('utf-8')).hexdigest()[:16]}"
         )
 
-        # 卡点放行指令（PIN + 放行 / PIN + OK）
-        if norm_cmd in approve_keywords:
-            if not self.db.record_ntfy_cmd_if_new(cmd_id, "approve"):
-                return {"accepted": False, "reason": "duplicate", "cmd_id": cmd_id, "message": "重复放行指令已拦截"}
-            exec_detail = await self.on_approve("") if self.on_approve is not None else {"ok": True}
+        parsed = parse_remote_command(clean_text)
+
+        # 1) 非派活控制类指令（侦察 / 验收 / 干预 / 交付）
+        if parsed.category != "dispatch":
+            if not self.db.record_ntfy_cmd_if_new(cmd_id, parsed.action):
+                return {"accepted": False, "reason": "duplicate", "cmd_id": cmd_id, "message": "重复远程指令已拦截"}
+
+            exec_detail: dict[str, Any] = {}
+            if self.on_remote_command is not None:
+                exec_detail = await self.on_remote_command(parsed, cmd_id)
+            elif parsed.action in ("continue", "skip") and self.on_approve is not None:
+                exec_detail = await self.on_approve("")
+            elif parsed.action == "stop" and self.on_stop is not None:
+                exec_detail = await self.on_stop("")
+            else:
+                exec_detail = {"ok": True, "message": f"已收到指令：{parsed.action}"}
+
             self._last_command_feedback = {
                 "cmd_id": cmd_id,
-                "action": "approve",
-                "action_label": "手机口令放行",
+                "category": parsed.category,
+                "action": parsed.action,
+                "action_label": f"手机指令 · {parsed.action}",
                 "task_id": str(exec_detail.get("task_id") or ""),
                 "received_at": datetime.now(timezone.utc).isoformat(),
                 "result": exec_detail,
             }
-            try:
-                await self.send_mobile_notification(
-                    title="✅ 已收到手机放行口令",
-                    message=str(exec_detail.get("message") or "卡点已解锁，流水线继续执行下一步！"),
-                    task_id=str(exec_detail.get("task_id") or ""),
-                    include_actions=False,
-                    priority=3,
-                )
-            except Exception:
-                pass
             return {
                 "accepted": True,
                 "cmd_id": cmd_id,
-                "action": "approve",
+                "category": parsed.category,
+                "action": parsed.action,
+                "argument": parsed.argument,
                 "result": exec_detail,
             }
 
-        # 紧急停止指令（PIN + 停止 / PIN + STOP）
-        if norm_cmd in stop_keywords:
-            if not self.db.record_ntfy_cmd_if_new(cmd_id, "stop"):
-                return {"accepted": False, "reason": "duplicate", "cmd_id": cmd_id, "message": "重复停止指令已拦截"}
-            exec_detail = await self.on_stop("") if self.on_stop is not None else {"ok": True}
-            self._last_command_feedback = {
-                "cmd_id": cmd_id,
-                "action": "stop",
-                "action_label": "手机口令急停",
-                "task_id": "",
-                "received_at": datetime.now(timezone.utc).isoformat(),
-                "result": exec_detail,
-            }
-            return {
-                "accepted": True,
-                "cmd_id": cmd_id,
-                "action": "stop",
-                "result": exec_detail,
-            }
-
-        if "|" in clean_text:
-            prompt, extra = [part.strip() for part in clean_text.split("|", 1)]
-        else:
-            prompt, extra = clean_text, ""
-
+        # 2) 新任务派发（支持 | 分隔主需求与补充要求）
+        prompt = parsed.argument
+        extra = parsed.extra
         if not prompt:
             return {
                 "accepted": False,
@@ -597,7 +825,7 @@ class NtfyService:
                 "message": "重复远程派活指令已拦截",
             }
 
-        exec_detail: dict[str, Any] = {}
+        exec_detail = {}
         task_id = ""
         if self.on_dispatch is not None:
             exec_detail = await self.on_dispatch(prompt, extra)
@@ -612,6 +840,7 @@ class NtfyService:
                 message=receipt,
                 task_id=task_id,
                 include_actions=True,
+                scene="checkpoint_mid",
                 priority=4,
             )
         except Exception:
@@ -619,6 +848,7 @@ class NtfyService:
 
         self._last_command_feedback = {
             "cmd_id": cmd_id,
+            "category": "dispatch",
             "action": "dispatch",
             "action_label": "手机远程派活",
             "task_id": task_id,
@@ -629,6 +859,7 @@ class NtfyService:
         return {
             "accepted": True,
             "cmd_id": cmd_id,
+            "category": "dispatch",
             "action": "dispatch",
             "task_id": task_id,
             "prompt": prompt,
@@ -676,7 +907,8 @@ class NtfyService:
                 await asyncio.sleep(2.0)
                 continue
 
-            sse_url = f"{self._config['server_url'].rstrip('/')}/{self._config['in_topic']}/sse"
+            base_sse = f"{self._config['server_url'].rstrip('/')}/{self._config['in_topic']}/sse"
+            sse_url = f"{base_sse}?since={self._last_sse_id}" if self._last_sse_id else base_sse
             try:
                 async with httpx.AsyncClient(timeout=None) as client:
                     async with client.stream("GET", sse_url) as resp:
@@ -698,14 +930,26 @@ class NtfyService:
                                 evt = json.loads(raw_data)
                             except json.JSONDecodeError:
                                 continue
+                            evt_id = str(evt.get("id") or "").strip()
+                            if evt_id:
+                                self._last_sse_id = evt_id
                             if evt.get("event") != "message":
                                 continue
                             msg_body = evt.get("message")
                             if msg_body:
-                                await self.process_incoming_command(
-                                    msg_body,
-                                    message_id=str(evt.get("id") or "").strip() or None,
-                                )
+                                try:
+                                    await self.process_incoming_command(
+                                        msg_body,
+                                        message_id=evt_id or None,
+                                    )
+                                except Exception as cmd_exc:
+                                    logger.warning("处理 ntfy 远程指令异常（已隔离，不影响长连接）: %s", cmd_exc)
+                # 正常 EOF 断流也执行轻量退避，彻底避免热自旋重连风暴
+                self._listener_connected = False
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    continue
             except asyncio.CancelledError:
                 break
             except Exception as exc:

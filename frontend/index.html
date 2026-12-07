@@ -273,21 +273,27 @@
           <div class="pod-head">
             <div>
               <h2 class="pod-title">安全与远程网关</h2>
-              <p class="pod-sub">手机发含 PIN 消息即可远程派活或放行</p>
+              <p class="pod-sub">手机发含个人 PIN 消息即可遥控与验收</p>
             </div>
-            <span class="ntfy-led" id="gatewayNtfyLed" title="ntfy 通信指示灯"></span>
+            <div class="head-actions">
+              <span class="pin-security-badge is-locked" id="gatewayPinStatusBadge">未设 PIN · 已锁定</span>
+              <span class="ntfy-led" id="gatewayNtfyLed" title="ntfy 通信指示灯"></span>
+            </div>
           </div>
 
           <div class="neu-form-stack">
-            <label class="field-caption" for="gatewayPinInput">远程安全 PIN（任意位置包含即放行）</label>
+            <label class="field-caption" for="gatewayPinInput">远程安全 PIN（由你自主设定，任意位置包含即生效）</label>
             <div class="pin-inline-box" style="margin-top:0">
-              <input id="gatewayPinInput" class="neu-input neu-input-sm" type="password" autocomplete="off" placeholder="至少 4 位字符或数字" />
+              <input id="gatewayPinInput" class="neu-input neu-input-sm" type="password" autocomplete="off" placeholder="请先设定 4~32 位个人 PIN" />
               <button type="button" class="btn-neo btn-neo-soft btn-xs" id="gatewayTogglePinBtn">显示</button>
               <button type="button" class="btn-neo btn-neo-mint btn-xs" id="gatewaySavePinBtn">保存 PIN</button>
             </div>
             <div class="gateway-meta-row">
               <span class="hint-text" id="gatewayInterceptText">已安全拦截未授权消息：0 次</span>
-              <button type="button" class="btn-neo btn-neo-soft btn-xs" id="gatewayOpenQrBtn">扫码配对与指令格式</button>
+              <div class="mini-btn-group">
+                <button type="button" class="btn-neo btn-neo-sky btn-xs" id="gatewayTestPushBtn">测试推送</button>
+                <button type="button" class="btn-neo btn-neo-soft btn-xs" id="gatewayOpenQrBtn">频道与指令速查</button>
+              </div>
             </div>
           </div>
         </section>
@@ -740,18 +746,22 @@
         <div class="qr-info">
           <div class="qr-badge">手机远程发任务 / 卡点放行（需带安全 PIN）</div>
           <p class="qr-audience">往此频道发文字即可远程触发任务或放行卡点</p>
-          <p class="qr-tip">派活示例：<code>8848 帮我规划 3 天杭州游 | 列清单</code> · 放行示例：<code>8848 放行</code> 或 <code>8848 OK</code></p>
+          <p class="qr-tip">派活示例：<code>你的PIN 帮我整理周报 | 限500字</code> · 验收示例：<code>你的PIN 汇报现有成果</code> · 跳过：<code>你的PIN 跳过</code></p>
           <code class="qr-url" id="cmdUrlPreview"></code>
           <button type="button" class="btn-neo btn-neo-soft btn-xs" id="copyCmdTopicBtn" style="align-self:flex-start">复制发令频道号</button>
         </div>
       </div>
 
+      <div id="ntfyPinSecurityBanner" class="pin-security-banner is-locked">
+        尚未设定个人 PIN 码：远程遥控当前已安全锁定，请在下方设置您的专属 PIN 后即刻解锁。
+      </div>
+
       <div class="pin-setting-bar">
         <span class="pin-bar-label">远程安全 PIN：</span>
-        <input id="ntfyPinInput" class="neu-input neu-input-sm" type="password" autocomplete="off" placeholder="至少 4 位字符或数字" style="max-width:170px" />
+        <input id="ntfyPinInput" class="neu-input neu-input-sm" type="password" autocomplete="off" placeholder="请设定 4~32 位个人 PIN" style="max-width:190px" />
         <button type="button" class="btn-neo btn-neo-soft btn-xs" id="togglePinBtn">显示</button>
         <button type="button" class="btn-neo btn-neo-mint btn-xs" id="savePinBtn">保存 PIN</button>
-        <span class="hint-text">消息任意位置包含此 PIN 才会生效</span>
+        <span class="hint-text">任意位置含此 PIN 才生效 · 连续错 5 次锁定 5 分钟</span>
       </div>
 
       <div class="ntfy-controls">
@@ -762,7 +772,18 @@
 
         <div class="ntfy-server-row">
           <input id="ntfyServerInput" class="neu-input neu-input-sm" type="url" placeholder="https://ntfy.sh" />
-          <button type="button" class="btn-neo btn-neo-soft btn-xs" id="saveNtfyServerBtn">保存地址</button>
+          <button type="button" class="btn-neo btn-neo-soft btn-xs" id="saveNtfyServerBtn">保存配置</button>
+        </div>
+
+        <div class="ntfy-topics-grid">
+          <div class="form-row">
+            <label for="ntfyOutTopicInput">汇报频道名（电脑 → 手机）</label>
+            <input id="ntfyOutTopicInput" class="neu-input neu-input-sm" type="text" placeholder="自定义或保留随机频道名" />
+          </div>
+          <div class="form-row">
+            <label for="ntfyInTopicInput">发令频道名（手机 → 电脑）</label>
+            <input id="ntfyInTopicInput" class="neu-input neu-input-sm" type="text" placeholder="必须与汇报频道不同名" />
+          </div>
         </div>
 
         <div class="ntfy-action-row">
@@ -770,6 +791,11 @@
           <button type="button" class="btn-neo btn-neo-soft btn-xs" id="resetTopicBtn">更换新频道</button>
           <button type="button" class="btn-neo btn-neo-primary btn-xs" id="sendNtfyTestBtn">发送测试通知</button>
         </div>
+
+        <details class="cheatsheet-box" id="remoteCmdCheatsheetWrap">
+          <summary>📖 远程指令速查表（侦察 / 验收 / 干预 / 交付，点击任意指令一键复制）</summary>
+          <div id="remoteCmdCheatsheet" class="cheatsheet-grid"></div>
+        </details>
       </div>
     </div>
   </div>

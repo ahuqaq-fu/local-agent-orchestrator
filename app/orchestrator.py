@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +19,14 @@ from app.envelope import (
     parse_and_repair_envelope,
 )
 from app.power_guard import PowerGuard
+from app.remote_commands import (
+    MAX_BRIEF_REPORT_CHARS,
+    ParsedRemoteCommand,
+    build_diff_report,
+    build_offline_brief_report,
+    extract_smart_context,
+    package_task_artifacts_zip,
+)
 from app.security import SecurityManager
 from app.skill_loader import build_step_system_prompt
 
@@ -68,9 +77,102 @@ class WorkflowOrchestrator:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._running_tasks: dict[str, asyncio.Task[Any]] = {}
         self._approval_events: dict[str, asyncio.Event] = {}
+        self._pending_gates: dict[str, dict[str, Any]] = {}
+        self._pause_events: dict[str, asyncio.Event] = {}
+        self._agent_override: dict[str, str] = {}
+        self._gate_lock = threading.Lock()
+        self._watcher_stop = threading.Event()
+        self._watcher_thread: threading.Thread | None = None
         self._stop_requested: set[str] = set()
         # 确保默认 4 步标准业务岗位就绪
         self.db.ensure_default_workflow_slots("default")
+
+    def start_timeout_watcher(self) -> None:
+        """启动独立后台守护线程：每 0.5 秒巡检待审批卡点超时，离席时非阻塞自动跳过。"""
+        if self._watcher_thread is not None and self._watcher_thread.is_alive():
+            return
+        self._watcher_stop.clear()
+        self._watcher_thread = threading.Thread(
+            target=self._gate_timeout_thread_loop,
+            name="dsh-gate-timeout-watcher",
+            daemon=True,
+        )
+        self._watcher_thread.start()
+
+    def stop_timeout_watcher(self) -> None:
+        self._watcher_stop.set()
+
+    def _gate_timeout_thread_loop(self) -> None:
+        while not self._watcher_stop.is_set():
+            now = time.time()
+            expired_list: list[dict[str, Any]] = []
+            with self._gate_lock:
+                for gate in list(self._pending_gates.values()):
+                    dl = float(gate.get("deadline_ts") or 0.0)
+                    if dl > 0.0 and now >= dl and not gate.get("resolved"):
+                        expired_list.append(gate)
+
+            for gate in expired_list:
+                claimed = self.db.claim_gate_decision(
+                    gate_id=gate["gate_id"],
+                    task_id=gate["task_id"],
+                    decision="skip",
+                    source="timeout_auto_skip",
+                )
+                if not claimed:
+                    continue
+                with self._gate_lock:
+                    gate["resolved"] = True
+                    gate["decision"] = "skip"
+                    gate["source"] = "timeout_auto_skip"
+                ev: asyncio.Event | None = gate.get("event")
+                loop: asyncio.AbstractEventLoop | None = gate.get("loop")
+                if ev is not None and loop is not None and not loop.is_closed():
+                    loop.call_soon_threadsafe(ev.set)
+            self._watcher_stop.wait(0.5)
+
+    def _resolve_pending_gate(
+        self,
+        task_id: str,
+        *,
+        decision: str,
+        source: str,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """
+        使用 SQLite 原子锁安全解决等待中的卡点：
+        防止按钮点击与超时自动跳过在同一毫秒并发触发导致重复流转。
+        """
+        with self._gate_lock:
+            gate = self._pending_gates.get(task_id)
+        if gate is None:
+            return {"ok": False, "reason": "no_pending_gate", "task_id": task_id, "message": "该任务当前未处于弹窗等待状态"}
+
+        claimed = self.db.claim_gate_decision(
+            gate_id=gate["gate_id"],
+            task_id=task_id,
+            decision=decision,
+            source=source,
+        )
+        if not claimed:
+            existing = self.db.get_gate_decision(gate["gate_id"])
+            prev_src = existing.get("source") if existing else "other"
+            return {
+                "ok": False,
+                "already_decided": True,
+                "task_id": task_id,
+                "message": f"该卡点已由 {prev_src} 率先完成流转，已自动防重拦截",
+            }
+
+        with self._gate_lock:
+            gate["resolved"] = True
+            gate["decision"] = decision
+            gate["source"] = source
+            gate["note"] = note
+        ev: asyncio.Event | None = gate.get("event")
+        if ev is not None:
+            ev.set()
+        return {"ok": True, "task_id": task_id, "decision": decision, "gate_id": gate["gate_id"]}
 
     # -------- 启动自愈：收敛重启残留僵尸任务与失效冷却态 --------
     def recover_stale_state_on_startup(self) -> dict[str, int]:
@@ -307,26 +409,53 @@ class WorkflowOrchestrator:
         t.add_done_callback(_cleanup)
         return t
 
-    async def approve_task(self, task_id: str = "") -> dict[str, Any]:
-        """放行处于 waiting_approval 挂起状态的任务（供手机按钮或前端放行按钮调用）。"""
+    async def approve_task(
+        self,
+        task_id: str = "",
+        *,
+        decision: str = "continue",
+        source: str = "mobile_remote",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """放行/跳过/重做/回滚/归档处于 waiting_approval 挂起状态的任务（受 SQLite 原子并发卡点锁保护）。"""
         target_id = task_id.strip()
         if not target_id or target_id == "test_ping":
             if target_id == "test_ping":
-                return {"ok": True, "action": "approve", "message": "已收到手机端【放行下一步】测试指令"}
-            # 未指定 task_id 时自动寻找最近一个挂起等待审批的任务
+                return {"ok": True, "action": decision, "message": f"已收到手机端【{decision}】测试指令"}
             for item in self.list_tasks(limit=20):
                 if item["status"] == "waiting_approval":
                     target_id = item["task_id"]
                     break
         if not target_id:
-            return {"ok": False, "message": "当前没有等待手机确认放行的任务"}
+            return {"ok": False, "message": "当前没有等待确认放行的任务"}
+
+        if target_id in self._pending_gates:
+            res = self._resolve_pending_gate(target_id, decision=decision, source=source, note=note)
+            if not res.get("ok"):
+                return res
+            label_map = {
+                "skip": "已跳过当前询问卡点，继续推进流水线",
+                "continue": "已收到放行指令，继续执行",
+                "redo": f"已收到重做指令，原地重跑本步{('（意见：' + note[:60] + '）') if note else ''}",
+                "rollback": "已收到回滚指令，退回上一步重新执行",
+                "archive": "已收到确认归档指令，正在完成最终验收归档",
+            }
+            self.db.add_execution_log(
+                task_id=target_id,
+                slot_id=None,
+                agent_id=source,
+                status="approved" if decision in ("continue", "skip", "archive") else decision,
+                summary=label_map.get(decision, f"已执行卡点决策：{decision}"),
+                duration_ms=0,
+            )
+            return {"ok": True, "task_id": target_id, "decision": decision, "message": label_map.get(decision, "已放行")}
 
         ev = self._approval_events.get(target_id)
         if ev is not None:
             self.db.add_execution_log(
                 task_id=target_id,
                 slot_id=None,
-                agent_id="mobile_remote",
+                agent_id=source,
                 status="approved",
                 summary="已收到放行指令，继续执行下一步骤",
                 duration_ms=0,
@@ -334,6 +463,319 @@ class WorkflowOrchestrator:
             ev.set()
             return {"ok": True, "task_id": target_id, "message": f"任务 {target_id} 已放行"}
         return {"ok": False, "task_id": target_id, "message": "该任务当前未处于等待审批状态"}
+
+    def _find_target_task_id(self, prefer_waiting: bool = False) -> str:
+        """定位当前最相关的活跃或最近任务 ID（供全量远程指令路由使用）。"""
+        tasks = self.list_tasks(limit=20)
+        if prefer_waiting:
+            for item in tasks:
+                if item["status"] == "waiting_approval":
+                    return item["task_id"]
+        for item in tasks:
+            if item["status"] in ("waiting_approval", "running", "paused", "queued"):
+                return item["task_id"]
+        return tasks[0]["task_id"] if tasks else ""
+
+    async def _run_ai_review_brief(self, detail: dict[str, Any], *, strict_mode: bool = False) -> str:
+        """
+        调用智能上下文提取器 + 可用验收 AI 生成 <=1200 字的四段式手机体检简报；
+        若当前无可用外部 AI 或调用超时，自动降级为离线结构化体检简报，确保手机指令永不无响应。
+        """
+        smart_ctx = extract_smart_context(
+            original_prompt=str(detail.get("original_prompt") or ""),
+            extra_input=str(detail.get("envelope", {}).get("extra_input") or ""),
+            deliverable=str(detail.get("deliverable") or ""),
+            step_results=list(detail.get("step_results") or []),
+        )
+        review_agents = [
+            a for a in self.db.list_agents(status="idle")
+            if a.get("adapter_type") != "web_playwright"
+            and any(c in (a.get("capabilities") or []) for c in ("reasoning", "coding", "text"))
+        ]
+        review_agents.sort(key=lambda a: (1 if a.get("last_test_ok") else 0, str(a.get("updated_at") or "")), reverse=True)
+
+        if review_agents:
+            chosen = review_agents[0]
+            sys_prompt = (
+                "你是资深技术验收审查官，请基于给定上下文输出一份适合手机阅读的【严格缺陷审查报告】（总字数严格不超过 1200 字），"
+                "逐条列出安全风险、逻辑漏洞、边界隐患与修改建议。"
+                if strict_mode
+                else "你是资深交付验收官，请基于原始需求与最新产物输出【严格 1200 字以内】的四段式手机体检简报，"
+                "必须包含且仅包含以下四节：\n"
+                "一、交付概览（进度、体量与整体完成度）\n"
+                "二、核心提炼（关键产出要点）\n"
+                "三、风险瑕疵（发现的缺陷、缺漏或待确认点）\n"
+                "四、审批建议（明确建议确认归档、重做本步或具体修改方向）"
+            )
+            try:
+                api_key = self.security.get_secret(chosen["key_ref"]) if chosen.get("key_ref") else None
+                adapter = self.adapter_factory(chosen, api_key)
+                res = await asyncio.wait_for(adapter.execute(sys_prompt, smart_ctx), timeout=45.0)
+                if res.ok and res.output.strip():
+                    return res.output.strip()[:MAX_BRIEF_REPORT_CHARS]
+            except Exception:
+                pass
+
+        return build_offline_brief_report(
+            task_id=str(detail.get("task_id") or ""),
+            status=str(detail.get("status") or ""),
+            original_prompt=str(detail.get("original_prompt") or ""),
+            deliverable=str(detail.get("deliverable") or ""),
+            step_results=list(detail.get("step_results") or []),
+            logs=list(detail.get("logs") or []),
+        )
+
+    async def handle_remote_command(self, parsed: ParsedRemoteCommand, cmd_id: str) -> dict[str, Any]:
+        """
+        全量 4 大类 16 条手机远程指令路由器（严格遵循 dsh 仅做路由/汇报、不改任务架构的权责底线）：
+        - 侦察类：status / view_artifact / view_logs
+        - 验收类：brief_report / strict_review / diff_compare
+        - 干预类：revise_with_note / append_extra / handover_antigravity / skip / pause / continue / redo_step / rollback / stop
+        - 交付类：send_original / confirm_archive
+        """
+        action = parsed.action
+        task_id = self._find_target_task_id(prefer_waiting=(action in ("skip", "continue", "redo_step", "rollback", "confirm_archive", "revise_with_note")))
+
+        async def _push(title: str, msg: str, *, scene: str = "checkpoint_mid", actions: bool = False, priority: int = 3) -> None:
+            if self.ntfy_service is not None:
+                try:
+                    await self.ntfy_service.send_mobile_notification(
+                        title=title,
+                        message=msg,
+                        task_id=task_id,
+                        include_actions=actions,
+                        scene=scene,
+                        priority=priority,
+                    )
+                except Exception:
+                    pass
+
+        # ---- 1. 侦察类 ----
+        if action == "status":
+            snap = self.dsh.get_snapshot()
+            detail = self.get_task_detail(task_id) if task_id else None
+            gate_info = self._pending_gates.get(task_id) if task_id else None
+            countdown = ""
+            if gate_info and float(gate_info.get("deadline_ts") or 0) > 0:
+                rem = max(0, int(float(gate_info["deadline_ts"]) - time.time()))
+                countdown = f"\n卡点倒计时：{rem} 秒后自动跳过"
+            if detail:
+                msg = (
+                    f"任务：{detail['task_id']}\n"
+                    f"状态：{detail['status']} | 协调员：{snap['coordinator_name']} ({snap['state_label']})\n"
+                    f"当前节点：步骤 {snap['current_step']}/{snap['total_steps']} · {snap['current_role']}\n"
+                    f"最新摘要：{detail.get('summary') or '等待中'}{countdown}"
+                )
+            else:
+                msg = f"当前无活跃任务。协调员 {snap['coordinator_name']} 待命监听中。"
+            await _push("📊 流水线实时状态", msg, actions=bool(gate_info), scene="checkpoint_mid")
+            return {"ok": True, "action": action, "task_id": task_id, "message": msg}
+
+        if action == "view_artifact":
+            if not task_id:
+                msg = "暂无可查看的产物记录。"
+                await _push("📄 产物预览", msg)
+                return {"ok": False, "action": action, "message": msg}
+            detail = self.get_task_detail(task_id) or {}
+            deliv = str(detail.get("deliverable") or "（当前尚未生成正文产物）").strip()
+            msg = f"任务 {task_id} 最新产物（共 {len(deliv)} 字）：\n\n{deliv[:950]}"
+            await _push("📄 最新产物预览", msg, actions=True, scene="brief_report")
+            return {"ok": True, "action": action, "task_id": task_id, "message": msg}
+
+        if action == "view_logs":
+            if not task_id:
+                msg = "暂无执行日志。"
+                await _push("🧾 执行日志", msg)
+                return {"ok": False, "action": action, "message": msg}
+            logs = self.db.list_execution_logs(task_id)[-8:]
+            lines = [f"• [{l['status']}] {str(l.get('summary') or '')[:110]}" for l in logs]
+            msg = f"任务 {task_id} 最近 {len(lines)} 条日志：\n" + ("\n".join(lines) or "无记录")
+            await _push("🧾 流水线执行日志", msg)
+            return {"ok": True, "action": action, "task_id": task_id, "message": msg}
+
+        # ---- 2. 验收类 ----
+        if action in ("brief_report", "strict_review"):
+            if not task_id:
+                msg = "当前没有可验收的任务成果。"
+                await _push("📋 成果验收汇报", msg)
+                return {"ok": False, "action": action, "message": msg}
+            detail = self.get_task_detail(task_id) or {}
+            report = await self._run_ai_review_brief(detail, strict_mode=(action == "strict_review"))
+            title = "🔍 严格审查风险清单" if action == "strict_review" else "📋 现有成果手机体检简报"
+            await _push(title, report, actions=True, scene="brief_report", priority=4)
+            return {"ok": True, "action": action, "task_id": task_id, "report": report, "message": report}
+
+        if action == "diff_compare":
+            if not task_id:
+                msg = "暂无任务产物可供对比差异。"
+                await _push("🔀 产物差异对比", msg)
+                return {"ok": False, "action": action, "message": msg}
+            detail = self.get_task_detail(task_id) or {}
+            diff_text = build_diff_report(step_results=list(detail.get("step_results") or []))
+            await _push("🔀 版本差异对比", diff_text, actions=True, scene="brief_report")
+            return {"ok": True, "action": action, "task_id": task_id, "message": diff_text}
+
+        # ---- 3. 干预类 ----
+        if action == "skip":
+            res = await self.approve_task(task_id, decision="skip", source="mobile_remote")
+            await _push("⏭️ 已跳过当前询问卡点", str(res.get("message") or "流水线继续推进"), priority=3)
+            return res
+
+        if action == "continue":
+            # 优先解除暂停，再尝试解锁审批卡点
+            pe = self._pause_events.pop(task_id, None) if task_id else None
+            if pe is not None:
+                pe.set()
+                await self.update_envelope_cas(
+                    task_id,
+                    lambda cur: ({**cur["envelope"], "task_status": "running"}, cur["current_slot_id"], cur["author_agent"], "running"),
+                )
+                msg = f"任务 {task_id} 已解除暂停，继续运行"
+                await _push("▶️ 流水线已继续", msg)
+                return {"ok": True, "action": "continue", "task_id": task_id, "message": msg}
+            res = await self.approve_task(task_id, decision="continue", source="mobile_remote")
+            await _push("✅ 已收到手机放行口令", str(res.get("message") or "卡点已解锁"), priority=3)
+            return res
+
+        if action == "pause":
+            if not task_id or task_id not in self._running_tasks:
+                msg = "当前没有正在运行中的任务可暂停"
+                await _push("⏸️ 暂停提示", msg)
+                return {"ok": False, "action": action, "message": msg}
+            ev = asyncio.Event()
+            self._pause_events[task_id] = ev
+            await self.update_envelope_cas(
+                task_id,
+                lambda cur: ({**cur["envelope"], "task_status": "paused", "summary": "任务已由手机远程暂停，发送「PIN + 继续」恢复"}, cur["current_slot_id"], cur["author_agent"], "paused"),
+            )
+            msg = f"任务 {task_id} 将在当前步骤安全点暂停，发送「你的PIN 继续」即可恢复"
+            await _push("⏸️ 流水线已暂停", msg)
+            return {"ok": True, "action": action, "task_id": task_id, "message": msg}
+
+        if action == "redo_step":
+            res = await self.approve_task(task_id, decision="redo", source="mobile_remote")
+            await _push("🔄 已触发重做本步", str(res.get("message") or "正在重跑当前步骤"), priority=4)
+            return res
+
+        if action == "rollback":
+            res = await self.approve_task(task_id, decision="rollback", source="mobile_remote")
+            await _push("⏪ 已触发回滚上一步", str(res.get("message") or "正在退回上一步"), priority=4)
+            return res
+
+        if action == "revise_with_note":
+            note = parsed.argument.strip()
+            if not task_id:
+                msg = "暂无可修改的目标任务"
+                await _push("✏️ 修改提示", msg)
+                return {"ok": False, "action": action, "message": msg}
+            if task_id in self._pending_gates:
+                res = await self.approve_task(task_id, decision="redo", source="mobile_remote", note=note)
+                await _push("✏️ 已注入修改意见并重做本步", f"修改意见：{note[:180]}", priority=4)
+                return res
+            # 若任务已完结，基于原产物自动发起定向修订任务
+            detail = self.get_task_detail(task_id) or {}
+            new_rec = self.create_task(
+                prompt=f"{detail.get('original_prompt') or ''}\n\n【用户手机定向修改意见】\n{note}",
+                extra_input=f"基于上一版成果修订：{str(detail.get('deliverable') or '')[:1500]}",
+            )
+            self.launch_task_background(new_rec["task_id"])
+            msg = f"已基于原成果发起定向修订任务 {new_rec['task_id']}，意见：{note[:120]}"
+            await _push("✏️ 已启动定向修订流水线", msg, actions=True, scene="checkpoint_mid", priority=4)
+            return {"ok": True, "action": action, "task_id": new_rec["task_id"], "message": msg}
+
+        if action == "append_extra":
+            cond = parsed.argument.strip()
+            if not task_id:
+                msg = "当前没有活跃任务可追加要求"
+                await _push("➕ 补充要求提示", msg)
+                return {"ok": False, "action": action, "message": msg}
+            await self.update_envelope_cas(
+                task_id,
+                lambda cur: (
+                    {
+                        **cur["envelope"],
+                        "extra_input": (str(cur["envelope"].get("extra_input") or "") + f"\n[手机追加要求] {cond}").strip(),
+                    },
+                    cur["current_slot_id"],
+                    cur["author_agent"],
+                    None,
+                ),
+            )
+            msg = f"已向任务 {task_id} 追加补充要求：{cond[:150]}"
+            await _push("➕ 补充要求已注入", msg)
+            return {"ok": True, "action": action, "task_id": task_id, "message": msg}
+
+        if action == "handover_antigravity":
+            agy_agent = next(
+                (a for a in self.db.list_agents(status="idle") if "antigravity" in a["display_name"].lower() or a["agent_id"] == "builtin_antigravity"),
+                None,
+            )
+            if agy_agent is None:
+                msg = "未找到可用的 Antigravity 执行器，请先在电脑端确认其状态为就绪"
+                await _push("⚠️ 切换失败", msg)
+                return {"ok": False, "action": action, "message": msg}
+            if task_id:
+                self._agent_override[task_id] = agy_agent["agent_id"]
+                if task_id in self._pending_gates:
+                    await self.approve_task(task_id, decision="redo", source="mobile_remote", note="已切交 Antigravity 接管重做本步")
+            msg = f"已将任务 {task_id or '后续步骤'} 优先交由「{agy_agent['display_name']}」接管执行"
+            await _push("🤖 已交由 Antigravity 接管", msg, priority=4)
+            return {"ok": True, "action": action, "task_id": task_id, "agent_id": agy_agent["agent_id"], "message": msg}
+
+        if action == "stop":
+            res = await self.force_stop_task(task_id)
+            await _push("🛑 流水线已紧急停止", str(res.get("message") or "任务已停止"), priority=4)
+            return res
+
+        # ---- 4. 交付类 ----
+        if action in ("send_original", "confirm_archive"):
+            if not task_id:
+                msg = "暂无可打包发送的任务产物"
+                await _push("📦 交付提示", msg)
+                return {"ok": False, "action": action, "message": msg}
+
+            if action == "confirm_archive" and task_id in self._pending_gates:
+                await self.approve_task(task_id, decision="archive", source="mobile_remote")
+
+            detail = self.get_task_detail(task_id) or {}
+            zip_path, size_bytes = package_task_artifacts_zip(
+                data_dir=self.data_dir,
+                task_id=task_id,
+                detail=detail,
+                archive_mode=(action == "confirm_archive"),
+            )
+            attach_res: dict[str, Any] = {"ok": False, "message": "未配置 ntfy 附件服务"}
+            if self.ntfy_service is not None:
+                attach_res = await self.ntfy_service.send_file_attachment(
+                    file_path=zip_path,
+                    title="📦 成果归档成品原件" if action == "confirm_archive" else "📦 最新任务成果原件",
+                    message=f"任务 {task_id} 成果压缩包（{size_bytes / 1024:.1f} KB）",
+                )
+            if not attach_res.get("ok"):
+                await _push(
+                    "📦 成果打包完成",
+                    f"{attach_res.get('message')}\n本地归档路径：{zip_path}",
+                    priority=4,
+                )
+            self.db.add_execution_log(
+                task_id=task_id,
+                slot_id=None,
+                agent_id="mobile_remote",
+                status="archived" if action == "confirm_archive" else "exported",
+                summary=f"成果已打包至 {zip_path.name}（{size_bytes / 1024:.1f} KB），手机直传：{'成功' if attach_res.get('ok') else attach_res.get('message')}",
+                duration_ms=0,
+            )
+            return {
+                "ok": True,
+                "action": action,
+                "task_id": task_id,
+                "zip_path": str(zip_path),
+                "size_bytes": size_bytes,
+                "attachment": attach_res,
+                "message": str(attach_res.get("message") or f"已打包至 {zip_path}"),
+            }
+
+        return {"ok": False, "action": action, "message": f"未识别的远程指令：{action}"}
 
     async def force_stop_task(self, task_id: str = "") -> dict[str, Any]:
         """强制终止任务及正在执行的子进程树（支持手机【立即停止】按钮与前端急停）。"""
@@ -353,6 +795,12 @@ class WorkflowOrchestrator:
             ev = self._approval_events.pop(tid, None)
             if ev is not None:
                 ev.set()
+            pe = self._pause_events.pop(tid, None)
+            if pe is not None:
+                pe.set()
+            with self._gate_lock:
+                self._pending_gates.pop(tid, None)
+            self._agent_override.pop(tid, None)
             running = self._running_tasks.get(tid)
             if running and not running.done():
                 running.cancel()
@@ -539,8 +987,14 @@ class WorkflowOrchestrator:
                 while True:
                     if task_id in self._stop_requested:
                         break
+                    override_aid = self._agent_override.get(task_id)
+                    effective_slot = (
+                        {**slot, "bound_agent_id": override_aid}
+                        if override_aid and override_aid not in tried_agents
+                        else slot
+                    )
                     agent, is_fallback, fb_reason = self.resolve_agent_for_slot(
-                        slot,
+                        effective_slot,
                         exclude_agent_ids=tried_agents,
                     )
                     if agent is None:
@@ -708,7 +1162,7 @@ class WorkflowOrchestrator:
                     next_lock = "running"
                     next_task_status = "running"
 
-                needs_approval = bool(slot.get("require_approval")) and not will_revise
+                needs_approval = bool(slot.get("ask_popup") or slot.get("require_approval")) and not will_revise
                 if needs_approval:
                     next_lock = "waiting_approval"
                     next_task_status = "waiting_approval"
@@ -737,17 +1191,44 @@ class WorkflowOrchestrator:
                 self.render_readonly_board()
 
                 prev_envelope = step_dict
+                gate_decision = "continue"
 
                 if needs_approval:
+                    self.start_timeout_watcher()
                     ev = asyncio.Event()
                     self._approval_events[task_id] = ev
+                    timeout_skip_sec = max(0, int(slot.get("timeout_skip_sec", 180)))
+                    gate_id = f"{task_id}:{slot['slot_id']}:{safety_guard}"
+                    deadline_ts = (time.time() + timeout_skip_sec) if timeout_skip_sec > 0 else 0.0
+                    gate_entry: dict[str, Any] = {
+                        "gate_id": gate_id,
+                        "task_id": task_id,
+                        "slot_id": slot["slot_id"],
+                        "role_name": slot["role_name"],
+                        "deadline_ts": deadline_ts,
+                        "event": ev,
+                        "loop": asyncio.get_running_loop(),
+                        "resolved": False,
+                        "decision": "continue",
+                        "source": "",
+                        "note": "",
+                    }
+                    with self._gate_lock:
+                        self._pending_gates[task_id] = gate_entry
+
+                    scene_name = "checkpoint_final" if will_finish else "checkpoint_mid"
+                    timeout_tip = (
+                        f"（{timeout_skip_sec} 秒内未操作将自动跳过推进，离席零阻塞）"
+                        if timeout_skip_sec > 0
+                        else "（等待手动确认后推进）"
+                    )
                     self.dsh.issue_directive(
                         task_id=task_id,
                         current_step=int(slot["step_order"]),
                         action="wait_human",
                         next_role="待验收放行" if will_finish else (slots[next_slot_idx]["role_name"] if 0 <= next_slot_idx < len(slots) else slot["role_name"]),
                         assigned_tool=used_agent["display_name"],
-                        phone_notify=f"步骤「{slot['role_name']}」已完成，等待手机发送「PIN + 放行」或点击放行按钮",
+                        phone_notify=f"步骤「{slot['role_name']}」已完成{timeout_tip}",
                         total_steps=len(slots),
                     )
                     self.db.add_execution_log(
@@ -755,26 +1236,67 @@ class WorkflowOrchestrator:
                         slot_id=slot["slot_id"],
                         agent_id="system",
                         status="waiting_approval",
-                        summary=f"步骤「{slot['role_name']}」已完成，已挂起并推送手机确认放行通知",
+                        summary=f"步骤「{slot['role_name']}」已完成，已推送动态 3 按钮手机弹窗{timeout_tip}",
                         duration_ms=0,
                     )
                     if self.ntfy_service is not None:
                         await self.ntfy_service.send_mobile_notification(
-                            title=f"等待放行 · {slot['role_name']}",
-                            message=f"步骤已完成：{step_envelope.summary}",
+                            title=f"等待确认 · {slot['role_name']}",
+                            message=f"步骤已完成：{step_envelope.summary}\n{timeout_tip}",
                             task_id=task_id,
                             include_actions=True,
+                            scene=scene_name,
                             priority=4,
                         )
                     try:
                         await ev.wait()
                     finally:
                         self._approval_events.pop(task_id, None)
+                        with self._gate_lock:
+                            self._pending_gates.pop(task_id, None)
 
                     if task_id in self._stop_requested:
                         break
 
-                    if will_finish:
+                    gate_decision = str(gate_entry.get("decision") or "continue")
+                    gate_source = str(gate_entry.get("source") or "")
+                    gate_note = str(gate_entry.get("note") or "")
+
+                    if gate_source == "timeout_auto_skip":
+                        self.db.add_execution_log(
+                            task_id=task_id,
+                            slot_id=slot["slot_id"],
+                            agent_id="system",
+                            status="auto_skipped",
+                            summary=f"步骤「{slot['role_name']}」超过 {timeout_skip_sec} 秒未人工操作，后台守护线程已自动跳过并推进流程",
+                            duration_ms=0,
+                        )
+                        if self.ntfy_service is not None:
+                            await self.ntfy_service.send_mobile_notification(
+                                title=f"⏭️ 超时自动跳过 · {slot['role_name']}",
+                                message=f"超过 {timeout_skip_sec} 秒未操作，已自动跳过询问并推进后续流程。",
+                                task_id=task_id,
+                                include_actions=False,
+                                priority=3,
+                            )
+
+                    if gate_decision == "redo":
+                        revision_feedback = gate_note or "用户要求重做当前步骤，请提升交付质量"
+                        will_finish = False
+                        next_slot_idx = slot_idx
+                        await self.update_envelope_cas(
+                            task_id,
+                            lambda cur: ({**cur["envelope"], "task_status": "running"}, slot["slot_id"], cur["author_agent"], "running"),
+                        )
+                    elif gate_decision == "rollback" and slot_idx > 0:
+                        revision_feedback = gate_note or "用户要求回滚至上一步重新调整"
+                        will_finish = False
+                        next_slot_idx = slot_idx - 1
+                        await self.update_envelope_cas(
+                            task_id,
+                            lambda cur: ({**cur["envelope"], "task_status": "running"}, slots[next_slot_idx]["slot_id"], cur["author_agent"], "running"),
+                        )
+                    elif will_finish:
                         await self.update_envelope_cas(
                             task_id,
                             lambda cur: (
@@ -796,6 +1318,13 @@ class WorkflowOrchestrator:
                             ),
                         )
 
+                # 支持手机远程暂停点等待
+                pause_ev = self._pause_events.get(task_id)
+                if pause_ev is not None and not will_finish:
+                    await pause_ev.wait()
+                    if task_id in self._stop_requested:
+                        break
+
                 if will_finish:
                     self.dsh.issue_directive(
                         task_id=task_id,
@@ -811,7 +1340,8 @@ class WorkflowOrchestrator:
                             title=f"任务已完成 · {slot['role_name']}",
                             message=step_envelope.summary,
                             task_id=task_id,
-                            include_actions=False,
+                            include_actions=True,
+                            scene="checkpoint_final",
                             priority=3,
                         )
                     break

@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.ntfy_service import NtfyService
+from app.remote_commands import REMOTE_COMMAND_CHEATSHEET
 from app.schemas import NtfyConfigUpdateRequest, NtfyPinUpdateRequest
 from app.security import verify_local_token
 
@@ -26,6 +27,12 @@ async def get_ntfy_pairing(request: Request) -> dict[str, Any]:
     return _get_ntfy(request).get_pairing_info()
 
 
+@router.get("/commands")
+async def get_ntfy_commands_cheatsheet() -> dict[str, Any]:
+    """返回供前端展示的四类远程指令速查表。"""
+    return {"ok": True, "groups": REMOTE_COMMAND_CHEATSHEET}
+
+
 @router.put("/config")
 async def update_ntfy_config(
     payload: NtfyConfigUpdateRequest,
@@ -35,6 +42,8 @@ async def update_ntfy_config(
         return await _get_ntfy(request).update_config(
             server_url=payload.server_url,
             enabled=payload.enabled,
+            out_topic=payload.out_topic,
+            in_topic=payload.in_topic,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -63,9 +72,10 @@ async def send_ntfy_test(request: Request) -> dict[str, Any]:
     ntfy = _get_ntfy(request)
     res = await ntfy.send_mobile_notification(
         title="AI 工作台连接测试",
-        message="收到这条消息说明手机扫码绑定成功！你可以点击下方按钮测试双向遥控回传。",
+        message="收到这条消息说明手机扫码绑定成功！点击下方按钮即可测试动态 3 按钮回传（未设 PIN 时按钮自动锁定）。",
         task_id="test_ping",
         include_actions=True,
+        scene="test_ping",
         priority=4,
     )
     return {

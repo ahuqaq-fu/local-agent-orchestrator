@@ -136,7 +136,9 @@ class Step4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 decoded = base64.b64decode(data_url.split(",", 1)[1]).decode("utf-8")
                 self.assertIn("<svg", decoded)
 
-            # 测试推送包含【放行下一步】与【立即停止】双原生按钮且回传到 in_topic
+            # 设定个人 PIN 后，测试推送包含动态 3 按钮（第 3 个固定为「跳过」，开启 clear=True）且回传到 in_topic
+            r_pin = await client.put("/api/ntfy/pin", headers=headers, json={"pin": "a7K9"})
+            self.assertEqual(r_pin.status_code, 200)
             r_test = await client.post("/api/ntfy/test", headers=headers)
             self.assertEqual(r_test.status_code, 200)
             self.assertTrue(r_test.json()["ok"])
@@ -144,9 +146,12 @@ class Step4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
             _url, payload = self.sent_notifications[-1]
             self.assertEqual(payload["topic"], info["out_topic"])
             labels = [a["label"] for a in payload["actions"]]
-            self.assertEqual(labels, ["放行下一步", "立即停止"])
+            self.assertEqual(len(labels), 3)
+            self.assertEqual(labels[-1], "跳过")
             for act in payload["actions"]:
                 self.assertEqual(act["url"], f"https://ntfy.sh/{info['in_topic']}")
+                self.assertTrue(act["clear"])
+                self.assertIn("a7K9", act["body"])
 
             # 重置频道立即作废旧频道
             r_reset = await client.post("/api/ntfy/reset", headers=headers)
@@ -200,7 +205,10 @@ class Step4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
 
-            # 2.1 启动任务 -> 挂起在 waiting_approval -> 检查防休眠已开启 & 已向手机发按钮通知
+            # 先设定个人 PIN（零硬编码安全锁定）
+            await client.put("/api/ntfy/pin", headers=headers, json={"pin": "p9X4"})
+
+            # 2.1 启动任务 -> 挂起在 waiting_approval -> 检查防休眠已开启 & 已向手机发动态 3 按钮通知
             r_run = await client.post(
                 "/api/tasks/run",
                 headers=headers,
@@ -212,30 +220,32 @@ class Step4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.state.power_guard.is_preventing_sleep)
             self.assertGreaterEqual(len(self.sent_notifications), 1)
 
-            # 提取通知按钮里的真实 approve payload（带 cmd_id）
+            # 提取通知第 3 按钮（固定为「跳过」，带当前用户 PIN 且 clear=True）
             last_actions = self.sent_notifications[-1][1]["actions"]
-            approve_body = json.loads(last_actions[0]["body"])
-            cmd_id = approve_body["cmd_id"]
-            self.assertEqual(approve_body["task_id"], task_id)
+            self.assertEqual(len(last_actions), 3)
+            self.assertEqual(last_actions[2]["label"], "跳过")
+            self.assertTrue(last_actions[2]["clear"])
+            skip_body = last_actions[2]["body"]
+            self.assertIn("p9X4", skip_body)
 
-            # 2.2 模拟手机端连续发送两次完全相同的 cmd_id（模拟断网重传）
-            res_first = await app.state.ntfy.process_incoming_command(approve_body)
-            res_second = await app.state.ntfy.process_incoming_command(approve_body)
+            # 2.2 模拟手机端连续发送两次完全相同的 message_id（模拟断网重传）
+            res_first = await app.state.ntfy.process_incoming_command(skip_body, message_id="msg_skip_001")
+            res_second = await app.state.ntfy.process_incoming_command(skip_body, message_id="msg_skip_001")
             self.assertTrue(res_first["accepted"], res_first)
             self.assertFalse(res_second["accepted"])
             self.assertEqual(res_second["reason"], "duplicate")
 
             # 验证数据库 ntfy_cmd_history 仅记录 1 次该 cmd_id
             history = app.state.db.list_ntfy_cmd_history()
-            matching = [h for h in history if h["cmd_id"] == cmd_id]
+            matching = [h for h in history if h["cmd_id"] == res_first["cmd_id"]]
             self.assertEqual(len(matching), 1)
 
-            # 验证任务顺利放行完成，全部 2 步完成且防休眠已释放
+            # 验证任务顺利跳过卡点完成，全部 2 步完成且防休眠已释放
             completed = await self._wait_status(client, headers, task_id, {"completed"})
             self.assertEqual(len(completed["step_results"]), 2)
             self.assertFalse(app.state.power_guard.is_preventing_sleep)
 
-            # 2.3 启动第 2 个任务 -> 挂起后模拟手机点击【立即停止】按钮 -> 强制终止
+            # 2.3 启动第 2 个任务 -> 挂起后模拟手机发送「PIN + 停止」 -> 强制终止
             r_run2 = await client.post(
                 "/api/tasks/run",
                 headers=headers,
@@ -243,8 +253,7 @@ class Step4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
             )
             task_id2 = r_run2.json()["task_id"]
             await self._wait_status(client, headers, task_id2, {"waiting_approval"})
-            stop_body = json.loads(self.sent_notifications[-1][1]["actions"][1]["body"])
-            stop_res = await app.state.ntfy.process_incoming_command(stop_body)
+            stop_res = await app.state.ntfy.process_incoming_command("p9X4 停止", message_id="msg_stop_002")
             self.assertTrue(stop_res["accepted"], stop_res)
 
             stopped = await self._wait_status(client, headers, task_id2, {"stopped"})

@@ -42,12 +42,13 @@ def create_app(
         try:
             yield
         finally:
+            application.state.orchestrator.stop_timeout_watcher()
             await application.state.ntfy.stop_ntfy_listener()
             application.state.power_guard.release_all()
 
     app = FastAPI(
         title="流水线协同",
-        version="4.3.3",
+        version="4.4.0",
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
@@ -121,6 +122,7 @@ def create_app(
         on_approve=orchestrator.approve_task,
         on_stop=orchestrator.force_stop_task,
         on_dispatch=_remote_dispatch,
+        on_remote_command=orchestrator.handle_remote_command,
         http_sender=ntfy_http_sender,
     )
     orchestrator.ntfy_service = ntfy_service

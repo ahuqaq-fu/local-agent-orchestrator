@@ -158,7 +158,9 @@ class WorkflowSlotItem(BaseModel):
         default_factory=lambda: ["text"], min_length=1, description="本岗位所需能力标签"
     )
     skill_path: str | None = Field(default=None, description="本步挂载的 /skill Markdown 说明书路径")
-    require_approval: bool = Field(default=False, description="完成后是否挂起并等待手机确认放行")
+    require_approval: bool = Field(default=False, description="完成后是否弹窗询问并等待手机确认放行")
+    ask_popup: bool | None = Field(default=None, description="节点到达卡点时是否向手机推送 3 按钮弹窗询问")
+    timeout_skip_sec: int = Field(default=180, ge=0, le=3600, description="超时自动跳过秒数（0 表示仅手动不自动跳过）")
 
 
 class WorkflowSlotResponse(BaseModel):
@@ -170,6 +172,8 @@ class WorkflowSlotResponse(BaseModel):
     required_capabilities: list[str]
     skill_path: str | None = None
     require_approval: bool = False
+    ask_popup: bool = False
+    timeout_skip_sec: int = 180
     updated_at: str
 
 
@@ -244,6 +248,8 @@ class TaskSummaryItem(BaseModel):
 class NtfyConfigUpdateRequest(BaseModel):
     server_url: str | None = Field(default=None, description="ntfy 服务器地址（默认 https://ntfy.sh）")
     enabled: bool | None = Field(default=None, description="是否开启手机扫码遥控与推送")
+    out_topic: str | None = Field(default=None, description="自定义汇报推送频道名（电脑 -> 手机）")
+    in_topic: str | None = Field(default=None, description="自定义发令接收频道名（手机 -> 电脑）")
 
 
 class FetchModelsRequest(BaseModel):

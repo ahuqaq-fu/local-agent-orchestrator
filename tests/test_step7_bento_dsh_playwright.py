@@ -243,21 +243,21 @@ class Step7BentoDshPlaywrightTests(unittest.IsolatedAsyncioTestCase):
             on_dispatch=_on_dispatch,
             http_sender=_mock_sender,
         )
-        ntfy.set_remote_pin("8848")
+        ntfy.set_remote_pin("k7M2")
 
         # 无 PIN 消息必须拦截
         await ntfy._process_text_dispatch("放行", message_id="evt_no_pin")
         self.assertEqual(len(events), 0)
         self.assertEqual(ntfy.get_pairing_info()["intercepted_count"], 1)
 
-        # PIN 在前：8848 放行
-        await ntfy._process_text_dispatch("8848 放行", message_id="evt_approve_1")
-        # PIN 在后：OK 8848
-        await ntfy._process_text_dispatch("OK 8848", message_id="evt_approve_2")
+        # PIN 在前：k7M2 放行
+        await ntfy._process_text_dispatch("k7M2 放行", message_id="evt_approve_1")
+        # PIN 在后：OK k7M2
+        await ntfy._process_text_dispatch("OK k7M2", message_id="evt_approve_2")
         # PIN + 停止
-        await ntfy._process_text_dispatch("8848 停止", message_id="evt_stop_1")
+        await ntfy._process_text_dispatch("k7M2 停止", message_id="evt_stop_1")
         # PIN 在中间 + 竖线分隔补充要求
-        await ntfy._process_text_dispatch("写一份产品周报 8848 | 不超过 500 字", message_id="evt_task_1")
+        await ntfy._process_text_dispatch("写一份产品周报 k7M2 | 不超过 500 字", message_id="evt_task_1")
 
         self.assertEqual(events[0], ("approve", ""))
         self.assertEqual(events[1], ("approve", ""))

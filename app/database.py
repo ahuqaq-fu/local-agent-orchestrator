@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS workflow_slots (
     required_capabilities TEXT NOT NULL,
     skill_path TEXT,
     require_approval INTEGER NOT NULL DEFAULT 0,
+    ask_popup INTEGER NOT NULL DEFAULT 0,
+    timeout_skip_sec INTEGER NOT NULL DEFAULT 180,
     updated_at TEXT NOT NULL
 );
 
@@ -77,6 +79,23 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS user_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gate_decisions (
+    gate_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    source TEXT NOT NULL,
+    decided_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_execution_logs_task_id ON execution_logs(task_id);
+CREATE INDEX IF NOT EXISTS idx_task_envelopes_updated_at ON task_envelopes(updated_at DESC);
 """
 
 
@@ -135,7 +154,7 @@ class Database:
     def init_db(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
-            # 兼容已有旧版数据库平滑迁移：补充 require_approval 字段
+            # 兼容已有旧版数据库平滑迁移：补充 require_approval / ask_popup / timeout_skip_sec 字段
             cols = {
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(workflow_slots);").fetchall()
@@ -143,6 +162,17 @@ class Database:
             if "require_approval" not in cols:
                 conn.execute(
                     "ALTER TABLE workflow_slots ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "ask_popup" not in cols:
+                conn.execute(
+                    "ALTER TABLE workflow_slots ADD COLUMN ask_popup INTEGER NOT NULL DEFAULT 0;"
+                )
+                conn.execute(
+                    "UPDATE workflow_slots SET ask_popup = require_approval WHERE require_approval = 1;"
+                )
+            if "timeout_skip_sec" not in cols:
+                conn.execute(
+                    "ALTER TABLE workflow_slots ADD COLUMN timeout_skip_sec INTEGER NOT NULL DEFAULT 180;"
                 )
             # 平滑迁移旧版 agent_registry CHECK 约束，允许 web_playwright 网页端执行器
             tbl_row = conn.execute(
@@ -173,9 +203,21 @@ class Database:
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES ('view_mode', 'pipeline');"
             )
-            conn.execute(
-                "INSERT OR IGNORE INTO settings (key, value) VALUES ('remote_pin', '8848');"
-            )
+            # 零硬编码安全原则：绝不写入任何固定默认 PIN；清理旧表残留，仅迁移用户曾自定义过的非弱口令至 user_settings
+            legacy_pin_row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'remote_pin';"
+            ).fetchone()
+            if legacy_pin_row is not None:
+                legacy_val = str(legacy_pin_row["value"] or "").strip()
+                existing_user_pin = conn.execute(
+                    "SELECT value FROM user_settings WHERE key = 'remote_pin';"
+                ).fetchone()
+                if existing_user_pin is None and legacy_val and legacy_val not in ("8848", "0000", "1111", "1234"):
+                    conn.execute(
+                        "INSERT INTO user_settings (key, value, updated_at) VALUES ('remote_pin', ?, ?);",
+                        (legacy_val, _utc_now()),
+                    )
+                conn.execute("DELETE FROM settings WHERE key = 'remote_pin';")
 
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         with self.connect() as conn:
@@ -194,6 +236,57 @@ class Database:
                 """,
                 (key, str(value)),
             )
+
+    def get_user_setting(self, key: str, default: str | None = None) -> str | None:
+        """从 user_settings 读取使用者自主设定的动态配置（如 remote_pin、防爆破状态等）。"""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM user_settings WHERE key = ?;",
+                (key,),
+            ).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_user_setting(self, key: str, value: str) -> None:
+        """写入或更新 user_settings 配置项。"""
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_settings (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+                """,
+                (key, str(value), _utc_now()),
+            )
+
+    def delete_user_setting(self, key: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM user_settings WHERE key = ?;", (key,))
+
+    def claim_gate_decision(
+        self,
+        *,
+        gate_id: str,
+        task_id: str,
+        decision: str,
+        source: str,
+    ) -> bool:
+        """SQLite 原子并发卡点锁：防止手机按钮点击与后台超时自动跳过在同一瞬间重复流转。"""
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO gate_decisions (gate_id, task_id, decision, source, decided_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (gate_id, task_id, decision, source, _utc_now()),
+            )
+            return cur.rowcount == 1
+
+    def get_gate_decision(self, gate_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM gate_decisions WHERE gate_id = ?;",
+                (gate_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
 
     def get_all_settings(self) -> dict[str, str]:
         with self.connect() as conn:
@@ -437,6 +530,8 @@ class Database:
                 "required_capabilities": ["reasoning"],
                 "skill_path": "skills_builtin/01_requirement_analyst.md",
                 "require_approval": False,
+                "ask_popup": False,
+                "timeout_skip_sec": 180,
             },
             {
                 "slot_id": "slot_step_2",
@@ -446,6 +541,8 @@ class Database:
                 "required_capabilities": ["reasoning", "coding"],
                 "skill_path": "skills_builtin/02_worker.md",
                 "require_approval": False,
+                "ask_popup": False,
+                "timeout_skip_sec": 180,
             },
             {
                 "slot_id": "slot_step_3",
@@ -455,6 +552,8 @@ class Database:
                 "required_capabilities": ["text"],
                 "skill_path": "skills_builtin/03_copy_editor.md",
                 "require_approval": False,
+                "ask_popup": False,
+                "timeout_skip_sec": 180,
             },
             {
                 "slot_id": "slot_step_4",
@@ -464,6 +563,8 @@ class Database:
                 "required_capabilities": ["reasoning", "coding"],
                 "skill_path": "skills_builtin/04_reviewer_pro.md",
                 "require_approval": True,
+                "ask_popup": True,
+                "timeout_skip_sec": 180,
             },
         ]
         return self.replace_workflow_slots(flow_id, defaults)
@@ -484,6 +585,10 @@ class Database:
                 caps = json.loads(r["required_capabilities"]) if r["required_capabilities"] else []
             except json.JSONDecodeError:
                 caps = []
+            keys = r.keys()
+            req_app = bool(r["require_approval"]) if "require_approval" in keys else False
+            ask_pop = bool(r["ask_popup"]) if "ask_popup" in keys else req_app
+            timeout_sec = int(r["timeout_skip_sec"]) if ("timeout_skip_sec" in keys and r["timeout_skip_sec"] is not None) else 180
             result.append(
                 {
                     "slot_id": r["slot_id"],
@@ -493,7 +598,9 @@ class Database:
                     "bound_agent_id": r["bound_agent_id"],
                     "required_capabilities": caps,
                     "skill_path": r["skill_path"],
-                    "require_approval": bool(r["require_approval"]) if "require_approval" in r.keys() else False,
+                    "require_approval": req_app or ask_pop,
+                    "ask_popup": ask_pop or req_app,
+                    "timeout_skip_sec": max(0, min(3600, timeout_sec)),
                     "updated_at": r["updated_at"],
                 }
             )
@@ -504,7 +611,7 @@ class Database:
         flow_id: str,
         slots: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """原子化替换指定工作流的全部岗位槽位（支持自由换位、增删、改绑、换技能与手机审批开关）。"""
+        """原子化替换指定工作流的全部岗位槽位（支持自由换位、增删、改绑、换技能、弹窗询问开关与超时自动跳过秒数）。"""
         now = _utc_now()
         ordered = sorted(slots, key=lambda s: int(s["step_order"]))
         with self.connect() as conn:
@@ -518,14 +625,24 @@ class Database:
                 if not req_caps:
                     req_caps = ["text"]
                 skill_path = str(item.get("skill_path") or "").strip() or None
-                req_approval = 1 if item.get("require_approval") else 0
+                raw_ask = item.get("ask_popup")
+                raw_req = item.get("require_approval")
+                if raw_ask is not None:
+                    popup_flag = 1 if raw_ask else 0
+                else:
+                    popup_flag = 1 if raw_req else 0
+                raw_timeout = item.get("timeout_skip_sec", 180)
+                try:
+                    timeout_skip_sec = max(0, min(3600, int(raw_timeout)))
+                except (TypeError, ValueError):
+                    timeout_skip_sec = 180
                 conn.execute(
                     """
                     INSERT INTO workflow_slots (
                         slot_id, flow_id, step_order, role_name,
                         bound_agent_id, required_capabilities, skill_path,
-                        require_approval, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        require_approval, ask_popup, timeout_skip_sec, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         slot_id,
@@ -535,7 +652,9 @@ class Database:
                         bound_agent_id,
                         json.dumps(req_caps, ensure_ascii=False),
                         skill_path,
-                        req_approval,
+                        popup_flag,
+                        popup_flag,
+                        timeout_skip_sec,
                         now,
                     ),
                 )

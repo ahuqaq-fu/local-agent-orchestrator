@@ -1,0 +1,357 @@
+"""v4.4.0 架构终审验收测试：零硬编码动态 PIN + 防爆破、动态 3 按钮与非阻塞超时跳过并发锁、全量 16 指令路由、智能上下文提取、AI 四段式体检简报及 <=15MB 附件直传。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import httpx
+
+from app.adapters.base import BaseAdapter, ExecuteResult, TestResult
+from app.main import create_app
+from app.remote_commands import (
+    MAX_BRIEF_REPORT_CHARS,
+    MAX_REVIEW_CONTEXT_CHARS,
+    extract_smart_context,
+    parse_remote_command,
+)
+
+
+class _DummyStepAdapter(BaseAdapter):
+    adapter_type = "official_api"
+
+    def __init__(self, endpoint_config: dict[str, Any], *, mode: str = "normal") -> None:
+        super().__init__(endpoint_config)
+        self.mode = mode
+        self.calls = 0
+
+    async def test_connection(self) -> TestResult:
+        return TestResult(ok=True, latency_ms=1, message="ok")
+
+    async def execute(self, system_prompt: str, user_prompt: str) -> ExecuteResult:
+        self.calls += 1
+        if "四段式手机体检简报" in system_prompt:
+            return ExecuteResult(
+                ok=True,
+                output=(
+                    "一、交付概览\n已完成核心需求分析与代码交付。\n\n"
+                    "二、核心提炼\n新增零硬编码动态 PIN、3 按钮非阻塞跳过及全量指令路由。\n\n"
+                    "三、风险瑕疵\n未发现阻断级缺陷，建议确认手机频道已绑定。\n\n"
+                    "四、审批建议\n建议点击确认归档完成交付。"
+                ),
+                latency_ms=5,
+            )
+        return ExecuteResult(
+            ok=True,
+            output=json.dumps(
+                {
+                    "status": "success",
+                    "summary": f"第 {self.calls} 次执行产出完成",
+                    "deliverable": f"详细成果正文（第 {self.calls} 版）：包含完整方案与代码说明，确保字数充足且结构清晰。",
+                    "next_action": "continue",
+                },
+                ensure_ascii=False,
+            ),
+            latency_ms=4,
+        )
+
+
+class Step8V44ArchitectureTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="dsh_v44_")
+        self.data_dir = Path(self._tmp.name) / "data"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.pushed_notifications: list[tuple[str, dict[str, Any]]] = []
+        self.pushed_attachments: list[tuple[str, int, dict[str, str]]] = []
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    async def _fake_sender(self, server_url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.pushed_notifications.append((server_url, payload))
+        return {"ok": True, "status_code": 200, "message": "模拟推送成功"}
+
+    async def _fake_attach_sender(self, upload_url: str, raw_bytes: bytes, headers: dict[str, str]) -> dict[str, Any]:
+        self.pushed_attachments.append((upload_url, len(raw_bytes), headers))
+        return {"ok": True, "status_code": 200, "size_bytes": len(raw_bytes), "message": "模拟附件直传成功"}
+
+    async def _get_token(self, client: httpx.AsyncClient) -> str:
+        r = await client.get("/")
+        self.assertEqual(r.status_code, 200)
+        m = re.search(r'<meta name="dsh-token" content="([^"]+)"', r.text)
+        self.assertIsNotNone(m)
+        assert m is not None
+        return m.group(1)
+
+    async def test_1_zero_hardcoded_pin_bruteforce_lock_and_custom_topics(self) -> None:
+        """验证零硬编码 PIN（首次安全锁定）、弱 PIN 拦截、改 PIN 旧码立刻作废、5 次错锁及自定义频道。"""
+        app = create_app(
+            data_dir=self.data_dir,
+            enable_ntfy_listener=False,
+            ntfy_http_sender=self._fake_sender,
+        )
+        ntfy = app.state.ntfy
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:12450") as client:
+            token = await self._get_token(client)
+            headers = {"X-DSH-Token": token}
+
+            # 1) 首次启动未设 PIN -> 安全锁定
+            info = (await client.get("/api/ntfy/pairing", headers=headers)).json()
+            self.assertEqual(info["remote_pin"], "")
+            self.assertFalse(info["pin_configured"])
+            self.assertEqual(info["security_state"], "unconfigured")
+
+            # 未设 PIN 时任何远程指令均被安全拒绝
+            locked_res = await ntfy.process_incoming_command("8848 状态", message_id="m_unconf")
+            self.assertFalse(locked_res["accepted"])
+            self.assertEqual(locked_res["reason"], "pin_not_configured")
+
+            # 2) 拒绝弱 PIN（如 8848 / 1234 / 1111）
+            for weak in ("8848", "1234", "1111"):
+                r_weak = await client.put("/api/ntfy/pin", headers=headers, json={"pin": weak})
+                self.assertEqual(r_weak.status_code, 400)
+
+            # 3) 设定个人 PIN 后立即解锁，且自定义收发频道禁止同名
+            r_ok = await client.put("/api/ntfy/pin", headers=headers, json={"pin": "x7K9p"})
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertTrue(r_ok.json()["pin_configured"])
+            self.assertEqual(r_ok.json()["security_state"], "unlocked")
+
+            r_same_topic = await client.put(
+                "/api/ntfy/config",
+                headers=headers,
+                json={"out_topic": "my_same_chan", "in_topic": "my_same_chan"},
+            )
+            self.assertEqual(r_same_topic.status_code, 400)
+
+            r_custom_topic = await client.put(
+                "/api/ntfy/config",
+                headers=headers,
+                json={"out_topic": "my_log_chan_01", "in_topic": "my_cmd_chan_01"},
+            )
+            self.assertEqual(r_custom_topic.status_code, 200)
+            self.assertEqual(r_custom_topic.json()["out_topic"], "my_log_chan_01")
+            self.assertEqual(r_custom_topic.json()["in_topic"], "my_cmd_chan_01")
+
+            # 4) 修改 PIN 后旧 PIN 立即作废
+            await client.put("/api/ntfy/pin", headers=headers, json={"pin": "z4W8m"})
+            old_pin_res = await ntfy.process_incoming_command("x7K9p 状态", message_id="m_old_pin")
+            self.assertFalse(old_pin_res["accepted"])
+            self.assertEqual(old_pin_res["reason"], "invalid_pin")
+
+            # 5) 连续 5 次输错触发防暴力破解锁定（旧 PIN 已算第 1 次，再错 4 次即锁）
+            for i in range(4):
+                res = await ntfy.process_incoming_command(f"wrong_{i} 状态", message_id=f"m_bf_{i}")
+                self.assertFalse(res["accepted"])
+            self.assertEqual(ntfy.get_pin_lock_state()["security_state"], "bruteforce_locked")
+            # 锁定期间即使输入正确 PIN 也会被拒绝
+            blocked_good = await ntfy.process_incoming_command("z4W8m 状态", message_id="m_blocked_good")
+            self.assertFalse(blocked_good["accepted"])
+            self.assertEqual(blocked_good["reason"], "pin_locked")
+
+            # 桌面端重设 PIN 立刻解除防爆破锁定
+            await client.put("/api/ntfy/pin", headers=headers, json={"pin": "q9R3n"})
+            self.assertEqual(ntfy.get_pin_lock_state()["security_state"], "unlocked")
+
+    async def test_2_timeout_auto_skip_3_buttons_and_atomic_concurrency_lock(self) -> None:
+        """验证动态 3 按钮弹窗（clear=True）、超时自动跳过（离席零阻塞）与 SQLite 原子并发防重锁。"""
+        adapter = _DummyStepAdapter({})
+        app = create_app(
+            data_dir=self.data_dir,
+            enable_ntfy_listener=False,
+            adapter_factory=lambda _a, _k: adapter,
+            ntfy_http_sender=self._fake_sender,
+        )
+        app.state.ntfy.set_remote_pin("v6T2k")
+        app.state.db.create_agent(
+            agent_id="agent_v44",
+            display_name="V44测试工具",
+            adapter_type="official_api",
+            endpoint_config={"base_url": "https://api.example.com/v1", "model_name": "m"},
+            capabilities=["text", "reasoning", "coding"],
+        )
+        # 配置 2 步：第 1 步开启弹窗询问且超时 1 秒自动跳过，第 2 步不弹窗直接完成
+        app.state.db.replace_workflow_slots(
+            "default",
+            [
+                {
+                    "slot_id": "slot_p1",
+                    "step_order": 1,
+                    "role_name": "需求分析员",
+                    "bound_agent_id": "agent_v44",
+                    "required_capabilities": ["reasoning"],
+                    "skill_path": "skills_builtin/01_requirement_analyst.md",
+                    "require_approval": True,
+                    "ask_popup": True,
+                    "timeout_skip_sec": 1,
+                },
+                {
+                    "slot_id": "slot_p2",
+                    "step_order": 2,
+                    "role_name": "审查员",
+                    "bound_agent_id": "agent_v44",
+                    "required_capabilities": ["coding"],
+                    "skill_path": "skills_builtin/04_reviewer_pro.md",
+                    "require_approval": False,
+                    "ask_popup": False,
+                    "timeout_skip_sec": 0,
+                },
+            ],
+        )
+
+        # 1) 验证 SQLite 原子并发卡点锁：同一 gate_id 并发抢占仅首次成功
+        first_claim = app.state.db.claim_gate_decision(
+            gate_id="gate_race_001", task_id="t1", decision="skip", source="mobile_remote"
+        )
+        second_claim = app.state.db.claim_gate_decision(
+            gate_id="gate_race_001", task_id="t1", decision="skip", source="timeout_auto_skip"
+        )
+        self.assertTrue(first_claim)
+        self.assertFalse(second_claim)
+
+        # 2) 启动任务且不点任何按钮：1 秒后由后台独立守护线程自动跳过并推完第 2 步完成
+        rec = app.state.orchestrator.create_task(prompt="验证超时自动跳过零阻塞")
+        detail = await asyncio.wait_for(app.state.orchestrator.run_task(rec["task_id"]), timeout=8.0)
+        self.assertEqual(detail["status"], "completed")
+        self.assertEqual(adapter.calls, 2)
+
+        # 验证卡点弹窗推送了动态 3 按钮（前 2 个场景动作 + 第 3 个固定「跳过」，clear=True，含当前 PIN）
+        popup_msgs = [p for _u, p in self.pushed_notifications if "等待确认" in p.get("title", "")]
+        self.assertGreaterEqual(len(popup_msgs), 1)
+        actions = popup_msgs[0].get("actions") or []
+        self.assertEqual(len(actions), 3)
+        self.assertEqual(actions[2]["label"], "跳过")
+        self.assertTrue(all(a.get("clear") is True for a in actions))
+        self.assertTrue(all("v6T2k" in a.get("body", "") for a in actions))
+        # 验证自动跳过日志已记录
+        self.assertTrue(any(l["status"] == "auto_skipped" for l in detail["logs"]))
+
+    async def test_3_full_16_remote_commands_ai_brief_smart_context_and_zip_attach(self) -> None:
+        """验证全量 4 大类远程指令解析路由、智能多文件上下文压缩、AI 四段式简报（<=1200 字）及 <15MB 附件直传。"""
+        # 1) 验证 4 大类全部指令解析准确
+        cases = [
+            ("状态", "recon", "status"),
+            ("看产物", "recon", "view_artifact"),
+            ("看日志", "recon", "view_logs"),
+            ("汇报现有成果", "review", "brief_report"),
+            ("严格审查", "review", "strict_review"),
+            ("对比差异", "review", "diff_compare"),
+            ("按这个改：把标题改精简", "intervene", "revise_with_note"),
+            ("补充要求：控制在300字内", "intervene", "append_extra"),
+            ("交给Antigravity", "intervene", "handover_antigravity"),
+            ("跳过本步", "intervene", "skip"),
+            ("暂停", "intervene", "pause"),
+            ("继续", "intervene", "continue"),
+            ("重做本步", "intervene", "redo_step"),
+            ("回滚", "intervene", "rollback"),
+            ("停止", "intervene", "stop"),
+            ("发我原件", "deliver", "send_original"),
+            ("确认归档", "deliver", "confirm_archive"),
+        ]
+        for text, exp_cat, exp_act in cases:
+            p = parse_remote_command(text)
+            self.assertEqual((p.category, p.action), (exp_cat, exp_act), msg=f"指令解析偏差: {text}")
+
+        # 2) 验证复杂多文件目录智能上下文提取不撑爆 8000 字预算
+        big_proj = self.data_dir / "mock_big_project"
+        big_proj.mkdir(parents=True, exist_ok=True)
+        for i in range(60):
+            (big_proj / f"module_{i:02d}.py").write_text(f"# module {i}\ndef fn_{i}():\n    return {i}\n" * 40, encoding="utf-8")
+        ctx = extract_smart_context(
+            original_prompt="帮我审查这个大工程",
+            extra_input="重点找安全漏洞",
+            deliverable="A" * 20000,
+            step_results=[{"step_order": 1, "role_name": "工作实干家", "agent_name": "agy", "summary": "已实现"}],
+            workspace_hint=big_proj,
+        )
+        self.assertLessEqual(len(ctx), MAX_REVIEW_CONTEXT_CHARS)
+        self.assertIn("工程目录结构骨架", ctx)
+        self.assertIn("中间过长内容已智能压缩", ctx)
+
+        # 3) 端到端测试「汇报现有成果」与「发我原件」附件直传
+        adapter = _DummyStepAdapter({})
+        app = create_app(
+            data_dir=self.data_dir,
+            enable_ntfy_listener=False,
+            adapter_factory=lambda _a, _k: adapter,
+            ntfy_http_sender=self._fake_sender,
+        )
+        app.state.ntfy.attachment_sender = self._fake_attach_sender
+        app.state.ntfy.set_remote_pin("m5P8r")
+        app.state.db.create_agent(
+            agent_id="agent_reviewer_ai",
+            display_name="验收AI",
+            adapter_type="official_api",
+            endpoint_config={"base_url": "https://api.example.com/v1", "model_name": "m"},
+            capabilities=["text", "reasoning", "coding"],
+        )
+        app.state.db.replace_workflow_slots(
+            "default",
+            [
+                {
+                    "slot_id": "slot_one",
+                    "step_order": 1,
+                    "role_name": "工作实干家",
+                    "bound_agent_id": "agent_reviewer_ai",
+                    "required_capabilities": ["coding"],
+                    "skill_path": "skills_builtin/02_worker.md",
+                    "require_approval": False,
+                    "ask_popup": False,
+                    "timeout_skip_sec": 0,
+                }
+            ],
+        )
+        rec = app.state.orchestrator.create_task(prompt="写一个完整工具脚本")
+        await app.state.orchestrator.run_task(rec["task_id"])
+
+        # 触发「汇报现有成果」
+        r_brief = await app.state.ntfy.process_incoming_command("m5P8r 汇报现有成果", message_id="cmd_brief_1")
+        self.assertTrue(r_brief["accepted"])
+        report = r_brief["result"]["report"]
+        self.assertLessEqual(len(report), MAX_BRIEF_REPORT_CHARS)
+        for sec in ("一、交付概览", "二、核心提炼", "三、风险瑕疵", "四、审批建议"):
+            self.assertIn(sec, report)
+
+        # 触发「发我原件」 -> 打包 ZIP 并 <15MB 附件直传手机
+        r_orig = await app.state.ntfy.process_incoming_command("发我原件 m5P8r", message_id="cmd_orig_1")
+        self.assertTrue(r_orig["accepted"])
+        self.assertEqual(len(self.pushed_attachments), 1)
+        self.assertGreater(self.pushed_attachments[0][1], 100)
+
+    def test_4_frontend_zero_hardcoded_pin_and_v44_controls(self) -> None:
+        """验证前端零硬编码 8848、节点弹窗/超时跳过控件、自定义频道与远程指令速查表全部就位。"""
+        fe = PROJECT_ROOT / "frontend"
+        html = (fe / "index.html").read_text(encoding="utf-8")
+        js = (fe / "app.js").read_text(encoding="utf-8")
+        css = (fe / "style.css").read_text(encoding="utf-8")
+
+        self.assertNotIn("8848", html)
+        self.assertNotIn("8848", js)
+        for needle in (
+            'id="gatewayPinStatusBadge"',
+            'id="ntfyPinSecurityBanner"',
+            'id="ntfyOutTopicInput"',
+            'id="ntfyInTopicInput"',
+            'id="remoteCmdCheatsheet"',
+            'id="gatewayTestPushBtn"',
+        ):
+            self.assertIn(needle, html)
+        for needle in ("timeout_skip_sec", "ask_popup", "/api/ntfy/commands", "renderPinSecurityStatus"):
+            self.assertIn(needle, js)
+        for needle in (".pin-security-badge", ".slot-timeout-box", ".cheatsheet-box"):
+            self.assertIn(needle, css)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
