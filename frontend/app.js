@@ -5,7 +5,8 @@
 
   const CAPABILITIES = [
     { key: "text", label: "写作" },
-    { key: "code", label: "代码" },
+    { key: "reasoning", label: "推理" },
+    { key: "coding", label: "代码" },
     { key: "vision", label: "看图" },
     { key: "desktop", label: "桌面" },
   ];
@@ -276,7 +277,7 @@
               <span class="port-badge">:${escHtml(s.port)}</span>
               <span class="hint-text">${s.already_registered ? "已添加" : `${s.latency_ms}ms`}</span>
             </div>
-            <strong style="font-size:13px">${escHtml(s.service_name)}</strong>
+            <strong style="font-size:13px">${escHtml(s.guessed_name || s.service_name || "本机服务")}</strong>
             <div class="hint-text" style="word-break:break-all">${escHtml(s.base_url)}</div>
             <button type="button" class="btn btn-primary btn-xs" data-attach-idx="${idx}" ${s.already_registered ? "disabled" : ""}>
               ${s.already_registered ? "已在列表" : "添加"}
@@ -289,7 +290,7 @@
             const svc = services[Number(attachBtn.dataset.attachIdx)];
             if (svc) {
               openQuickAttach({
-                name: svc.service_name,
+                name: svc.guessed_name || svc.service_name || "",
                 baseUrl: svc.base_url,
                 caps: svc.default_capabilities || ["text"],
               });
