@@ -47,7 +47,7 @@ def create_app(
 
     app = FastAPI(
         title="流水线协同",
-        version="4.3.0",
+        version="4.3.1",
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
@@ -64,6 +64,11 @@ def create_app(
     )
     app.state.power_guard = PowerGuard()
     app.state.dsh = DshCoordinator()
+    saved_coord_id = (app.state.db.get_setting("coordinator_agent_id", "builtin_dsh") or "builtin_dsh").strip() or "builtin_dsh"
+    if saved_coord_id != "builtin_dsh":
+        saved_coord_agent = app.state.db.get_agent(saved_coord_id)
+        if saved_coord_agent is not None:
+            app.state.dsh.set_coordinator(saved_coord_id, str(saved_coord_agent.get("display_name") or saved_coord_id))
 
     orchestrator = WorkflowOrchestrator(
         app.state.db,

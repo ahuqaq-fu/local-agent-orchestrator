@@ -44,6 +44,8 @@ class DshCoordinator:
     """独立于业务步骤之外的全局流水线协调员状态与标准 JSON 调度指令器。"""
 
     def __init__(self) -> None:
+        self.coordinator_agent_id: str = "builtin_dsh"
+        self.coordinator_display_name: str = "dsh"
         self.state: str = "idle"  # idle | routing | waiting_approval | retrying | completed | stopped | error
         self.current_task_id: str = ""
         self.current_step: int = 0
@@ -52,6 +54,14 @@ class DshCoordinator:
         self.assigned_tool: str = ""
         self.last_directive: dict[str, Any] | None = None
         self.updated_at: str = datetime.now(timezone.utc).isoformat()
+
+    def set_coordinator(self, agent_id: str, display_name: str) -> None:
+        """动态切换担任全局协调员的执行体（切换后仍受代码级权限白名单锁定）。"""
+        clean_id = str(agent_id or "builtin_dsh").strip() or "builtin_dsh"
+        clean_name = str(display_name or "dsh").strip() or "dsh"
+        self.coordinator_agent_id = clean_id
+        self.coordinator_display_name = "dsh" if clean_id == "builtin_dsh" else clean_name
+        self.updated_at = datetime.now(timezone.utc).isoformat()
 
     def issue_directive(
         self,
@@ -109,7 +119,9 @@ class DshCoordinator:
             "error": "异常告警",
         }
         return {
-            "coordinator_name": "流水线协调员 (dsh)",
+            "coordinator_agent_id": self.coordinator_agent_id,
+            "coordinator_display_name": self.coordinator_display_name,
+            "coordinator_name": f"流水线协调员 ({self.coordinator_display_name})",
             "permission_scope": "仅限状态流转、输出校验、异常重试、SQLite 状态更新与手机汇报（禁止拆解与改架构）",
             "allowed_actions": sorted(DSH_ALLOWED_ACTIONS),
             "forbidden_actions": sorted(DSH_FORBIDDEN_ACTIONS),

@@ -101,16 +101,23 @@
           </div>
         </section>
 
-        <!-- 舱 2：全局调度中枢 —— 流水线协调员 (dsh) 独立固定卡片（跨 5 列） -->
-        <aside class="neo-card pod-dsh pod-span-5" data-flip-id="pl-pod-dsh" aria-label="流水线协调员 (dsh) 全局监控">
+        <!-- 舱 2：全局调度中枢 —— 流水线协调员 (可切换) 独立固定卡片（跨 5 列） -->
+        <aside class="neo-card pod-dsh pod-span-5" id="plPodDsh" data-flip-id="pl-pod-dsh" aria-label="流水线协调员 (dsh) 全局监控">
           <div class="pod-head">
             <div class="pod-title-row">
               <span class="neo-badge badge-sky">DSH</span>
-              <h2 class="pod-title">流水线协调员 (dsh)</h2>
+              <h2 class="pod-title" id="plDshTitle">流水线协调员 (dsh)</h2>
             </div>
             <span class="neo-status-pill" id="plDshStateBadge">待命监听</span>
           </div>
           <p class="pod-sub">独立于业务步骤之外 · 仅限状态流转、输出校验、异常重试与手机汇报（无拆解/改架构权）</p>
+
+          <div class="dsh-switcher-row">
+            <label class="dsh-switcher-label" for="plDshCoordinatorSelect">当前协调员</label>
+            <select id="plDshCoordinatorSelect" class="neu-select neu-select-sm" title="切换担任全局流水线协调员的工具">
+              <option value="builtin_dsh">dsh（内置规则调度 · 推荐）</option>
+            </select>
+          </div>
 
           <div class="dsh-metrics-grid">
             <div class="neu-metric-tile">
@@ -229,16 +236,22 @@
           </div>
         </section>
 
-        <!-- 舱 2：全局调度中枢 —— 流水线协调员 (dsh)（跨 5 列） -->
-        <aside class="neo-card pod-dsh pod-span-5" data-flip-id="dev-pod-dsh" aria-label="全局调度中枢">
+        <!-- 舱 2：全局调度中枢 —— 流水线协调员 (可切换)（跨 5 列） -->
+        <aside class="neo-card pod-dsh pod-span-5" id="devPodDsh" data-flip-id="dev-pod-dsh" aria-label="全局调度中枢">
           <div class="pod-head">
             <div class="pod-title-row">
               <span class="neo-badge badge-sky">全局调度中枢</span>
-              <h2 class="pod-title">流水线协调员 (dsh)</h2>
+              <h2 class="pod-title" id="devDshTitle">流水线协调员 (dsh)</h2>
             </div>
             <span class="neo-status-pill" id="devDshStateBadge">待命监听</span>
           </div>
           <p class="pod-sub">权限代码级锁定：仅流转、校验、重试、SQLite 状态更新与手机汇报，严禁拆解或改架构</p>
+          <div class="dsh-switcher-row">
+            <label class="dsh-switcher-label" for="devDshCoordinatorSelect">切换协调员</label>
+            <select id="devDshCoordinatorSelect" class="neu-select neu-select-sm" title="下拉切换或从工具矩阵拖入任意工具切换全局协调员">
+              <option value="builtin_dsh">dsh（内置规则调度 · 推荐）</option>
+            </select>
+          </div>
           <div class="dsh-metrics-grid">
             <div class="neu-metric-tile">
               <span class="metric-label">当前流转节点</span>

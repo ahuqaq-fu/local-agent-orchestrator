@@ -154,10 +154,37 @@ class Step7BentoDshPlaywrightTests(unittest.IsolatedAsyncioTestCase):
             r_dsh = await client.get("/api/system/dsh-status", headers=headers)
             self.assertEqual(r_dsh.status_code, 200)
             dsh_data = r_dsh.json()
+            self.assertEqual(dsh_data["coordinator_agent_id"], "builtin_dsh")
             self.assertEqual(dsh_data["coordinator_name"], "流水线协调员 (dsh)")
             self.assertIn("decompose_task", dsh_data["forbidden_actions"])
             self.assertIn("ntfy_connected", dsh_data)
             self.assertIn("ntfy_intercepted_count", dsh_data)
+
+            # 3.1) 验证全局协调员可动态切换并持久化（切换为 Antigravity -> 切换不存在工具返回 404 -> 切回内置 dsh）
+            r_sw = await client.put(
+                "/api/system/dsh-coordinator",
+                json={"agent_id": "builtin_antigravity"},
+                headers=headers,
+            )
+            self.assertEqual(r_sw.status_code, 200)
+            self.assertEqual(r_sw.json()["coordinator_agent_id"], "builtin_antigravity")
+            self.assertEqual(r_sw.json()["coordinator_name"], "流水线协调员 (Antigravity)")
+            self.assertEqual(app.state.db.get_setting("coordinator_agent_id"), "builtin_antigravity")
+
+            r_sw_bad = await client.put(
+                "/api/system/dsh-coordinator",
+                json={"agent_id": "non_existent_agent"},
+                headers=headers,
+            )
+            self.assertEqual(r_sw_bad.status_code, 404)
+
+            r_sw_back = await client.put(
+                "/api/system/dsh-coordinator",
+                json={"agent_id": "builtin_dsh"},
+                headers=headers,
+            )
+            self.assertEqual(r_sw_back.status_code, 200)
+            self.assertEqual(r_sw_back.json()["coordinator_name"], "流水线协调员 (dsh)")
 
             # 4) 验证第三层抽屉岗位提示词读取与越权路径拦截
             r_read = await client.get(
@@ -280,8 +307,10 @@ class Step7BentoDshPlaywrightTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cubic-bezier(0.22, 1, 0.36, 1)", flip_js)
         for cap_label in ("写文字", "想方案", "写代码", "看图片", "控电脑", "发汇报"):
             self.assertIn(cap_label, js)
-        for api_path in ("/api/system/dsh-status", "/api/workflows/skill-content"):
+        for api_path in ("/api/system/dsh-status", "/api/system/dsh-coordinator", "/api/workflows/skill-content"):
             self.assertIn(api_path, js)
+        for sel_id in ('id="plDshCoordinatorSelect"', 'id="devDshCoordinatorSelect"'):
+            self.assertIn(sel_id, html)
 
 
 if __name__ == "__main__":

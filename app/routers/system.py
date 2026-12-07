@@ -6,7 +6,8 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
 
 from app.config import CAPABILITY_LABELS, HOST, PORT, PRESET_CATEGORIES, VENDOR_PRESETS
 from app.scanner import scan_local_services
@@ -61,11 +62,54 @@ async def get_system_info(request: Request) -> dict[str, Any]:
     }
 
 
+class DshCoordinatorSwitchRequest(BaseModel):
+    agent_id: str = Field(default="builtin_dsh", description="目标协调员 ID，builtin_dsh 表示内置轻量协调员 dsh")
+
+
 @router.get("/dsh-status")
 async def get_dsh_coordinator_status(request: Request) -> dict[str, Any]:
-    """返回全局独立「流水线协调员 (dsh)」实时调度状态与手机 ntfy 通信状态。"""
+    """返回全局独立「流水线协调员」实时调度状态、当前选定协调员与手机 ntfy 通信状态。"""
+    db = request.app.state.db
+    dsh = request.app.state.dsh
+    saved_id = (db.get_setting("coordinator_agent_id", "builtin_dsh") or "builtin_dsh").strip() or "builtin_dsh"
+    if saved_id == "builtin_dsh":
+        if dsh.coordinator_agent_id != "builtin_dsh":
+            dsh.set_coordinator("builtin_dsh", "dsh")
+    else:
+        agent = db.get_agent(saved_id)
+        if agent is not None:
+            dsh.set_coordinator(saved_id, str(agent.get("display_name") or saved_id))
+        else:
+            db.set_setting("coordinator_agent_id", "builtin_dsh")
+            dsh.set_coordinator("builtin_dsh", "dsh")
     ntfy_info = request.app.state.ntfy.get_pairing_info() if hasattr(request.app.state, "ntfy") else {}
-    return request.app.state.dsh.get_snapshot(ntfy_info=ntfy_info)
+    return dsh.get_snapshot(ntfy_info=ntfy_info)
+
+
+@router.put("/dsh-coordinator")
+async def switch_dsh_coordinator(
+    payload: DshCoordinatorSwitchRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """动态切换全局独立「流水线协调员」所使用的执行器并持久化到 SQLite settings。"""
+    db = request.app.state.db
+    dsh = request.app.state.dsh
+    target_id = (payload.agent_id or "builtin_dsh").strip() or "builtin_dsh"
+    if target_id == "builtin_dsh":
+        display_name = "dsh"
+    else:
+        agent = db.get_agent(target_id)
+        if agent is None:
+            raise HTTPException(status_code=404, detail="找不到要切换的协调员工具，请先刷新工具列表")
+        display_name = str(agent.get("display_name") or target_id)
+
+    db.set_setting("coordinator_agent_id", target_id)
+    dsh.set_coordinator(target_id, display_name)
+    ntfy_info = request.app.state.ntfy.get_pairing_info() if hasattr(request.app.state, "ntfy") else {}
+    snap = dsh.get_snapshot(ntfy_info=ntfy_info)
+    snap["ok"] = True
+    snap["message"] = f"已将全局流水线协调员切换为「{display_name}」（权限仍严格锁定为流转与汇报）"
+    return snap
 
 
 @router.get("/presets")

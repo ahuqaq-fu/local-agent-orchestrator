@@ -151,55 +151,141 @@
     return { ok: true, missing: [], agent };
   }
 
-  // -------- 全局独立「流水线协调员 (dsh)」状态刷新 --------
+  // -------- 全局独立「流水线协调员 (可切换)」状态刷新与切换 --------
+  function renderCoordinatorSelectors() {
+    const activeId = (state.dshStatus && state.dshStatus.coordinator_agent_id) || "builtin_dsh";
+    const options = [
+      { id: "builtin_dsh", label: "dsh（内置规则调度 · 零延迟推荐）" },
+      ...(state.allAgents || []).map((a) => ({
+        id: a.agent_id,
+        label: `${a.display_name}${a.is_enabled === false ? "（已停用）" : ""}`,
+      })),
+    ];
+    ["plDshCoordinatorSelect", "devDshCoordinatorSelect"].forEach((selId) => {
+      const sel = $(selId);
+      if (!sel) return;
+      sel.innerHTML = options
+        .map((opt) => `<option value="${escapeHtml(opt.id)}">${escapeHtml(opt.label)}</option>`)
+        .join("");
+      sel.value = options.some((o) => o.id === activeId) ? activeId : "builtin_dsh";
+    });
+  }
+
+  function applyDshSnapshotToDom(data) {
+    if (!data) return;
+    state.dshStatus = data;
+    const titleText = data.coordinator_name || "流水线协调员 (dsh)";
+    ["plDshTitle", "devDshTitle"].forEach((id) => {
+      if ($(id)) $(id).textContent = titleText;
+    });
+    renderCoordinatorSelectors();
+
+    const badgeCls =
+      data.state === "routing" || data.state === "retrying"
+        ? "is-running"
+        : data.state === "waiting_approval"
+          ? "is-waiting"
+          : data.state === "completed"
+            ? "is-done"
+            : data.state === "stopped" || data.state === "error"
+              ? "is-error"
+              : "";
+
+    ["plDshStateBadge", "devDshStateBadge"].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.textContent = data.state_label || "待命监听";
+      el.className = `neo-status-pill ${badgeCls}`;
+    });
+
+    const nodeText =
+      data.current_step > 0
+        ? `步骤 ${data.current_step}/${data.total_steps} · ${data.current_role}${data.assigned_tool ? ` (${data.assigned_tool})` : ""}`
+        : "待命监听中";
+    ["plDshCurrentNode", "devDshCurrentNode"].forEach((id) => {
+      if ($(id)) $(id).textContent = nodeText;
+    });
+
+    const ntfyText = data.ntfy_connected
+      ? "已连接发令频道"
+      : data.ntfy_running
+        ? "后台重连中..."
+        : "本地就绪";
+    ["plDshNtfyState", "devDshNtfyState"].forEach((id) => {
+      if ($(id)) $(id).textContent = ntfyText;
+    });
+
+    if ($("gatewayNtfyLed")) {
+      $("gatewayNtfyLed").classList.toggle("online", Boolean(data.ntfy_connected));
+    }
+    if ($("gatewayInterceptText")) {
+      $("gatewayInterceptText").textContent = `已安全拦截未授权消息：${data.ntfy_intercepted_count || 0} 次`;
+    }
+    if ($("devDshDirectiveLine") && data.last_directive) {
+      $("devDshDirectiveLine").textContent = JSON.stringify(data.last_directive);
+    }
+  }
+
+  async function switchCoordinator(agentId) {
+    const targetId = String(agentId || "builtin_dsh").trim() || "builtin_dsh";
+    try {
+      const data = await apiFetch("/api/system/dsh-coordinator", {
+        method: "PUT",
+        body: JSON.stringify({ agent_id: targetId }),
+      });
+      applyDshSnapshotToDom(data);
+      ["plDshTitle", "devDshTitle"].forEach((id) => {
+        if ($(id)) FLIP.pulse($(id));
+      });
+      showToast(data.message || `已切换全局协调员为「${data.coordinator_display_name || "dsh"}」`, "success", 3200);
+    } catch (err) {
+      showToast(`切换协调员失败：${err.message}`, "error", 4000);
+      renderCoordinatorSelectors();
+    }
+  }
+
+  function initCoordinatorSwitcher() {
+    ["plDshCoordinatorSelect", "devDshCoordinatorSelect"].forEach((selId) => {
+      const sel = $(selId);
+      if (!sel) return;
+      sel.addEventListener("change", () => {
+        switchCoordinator(sel.value);
+      });
+    });
+
+    // 支持从工具矩阵直接拖入任意工具到「全局调度中枢」卡片完成一键切换
+    ["devPodDsh", "plPodDsh"].forEach((podId) => {
+      const pod = $(podId);
+      if (!pod) return;
+      pod.addEventListener("dragover", (e) => {
+        if (!state.dragPayload || state.dragPayload.type !== "agent") return;
+        e.preventDefault();
+        pod.classList.add("drop-active");
+      });
+      pod.addEventListener("dragleave", () => {
+        pod.classList.remove("drop-active");
+      });
+      pod.addEventListener("drop", (e) => {
+        pod.classList.remove("drop-active");
+        const rawText = e.dataTransfer?.getData("text/plain") || "";
+        const dragAgentId =
+          (state.dragPayload && state.dragPayload.type === "agent" && state.dragPayload.agentId) ||
+          (rawText.startsWith("agent:") ? rawText.slice(6) : "");
+        if (!dragAgentId) return;
+        e.preventDefault();
+        if (dragAgentId === "__auto__") {
+          switchCoordinator("builtin_dsh");
+        } else {
+          switchCoordinator(dragAgentId);
+        }
+      });
+    });
+  }
+
   async function refreshDshStatus() {
     try {
       const data = await apiFetch("/api/system/dsh-status");
-      state.dshStatus = data;
-      const badgeCls =
-        data.state === "routing" || data.state === "retrying"
-          ? "is-running"
-          : data.state === "waiting_approval"
-            ? "is-waiting"
-            : data.state === "completed"
-              ? "is-done"
-              : data.state === "stopped" || data.state === "error"
-                ? "is-error"
-                : "";
-
-      ["plDshStateBadge", "devDshStateBadge"].forEach((id) => {
-        const el = $(id);
-        if (!el) return;
-        el.textContent = data.state_label || "待命监听";
-        el.className = `neo-status-pill ${badgeCls}`;
-      });
-
-      const nodeText =
-        data.current_step > 0
-          ? `步骤 ${data.current_step}/${data.total_steps} · ${data.current_role}${data.assigned_tool ? ` (${data.assigned_tool})` : ""}`
-          : "待命监听中";
-      ["plDshCurrentNode", "devDshCurrentNode"].forEach((id) => {
-        if ($(id)) $(id).textContent = nodeText;
-      });
-
-      const ntfyText = data.ntfy_connected
-        ? "已连接发令频道"
-        : data.ntfy_running
-          ? "后台重连中..."
-          : "本地就绪";
-      ["plDshNtfyState", "devDshNtfyState"].forEach((id) => {
-        if ($(id)) $(id).textContent = ntfyText;
-      });
-
-      if ($("gatewayNtfyLed")) {
-        $("gatewayNtfyLed").classList.toggle("online", Boolean(data.ntfy_connected));
-      }
-      if ($("gatewayInterceptText")) {
-        $("gatewayInterceptText").textContent = `已安全拦截未授权消息：${data.ntfy_intercepted_count || 0} 次`;
-      }
-      if ($("devDshDirectiveLine") && data.last_directive) {
-        $("devDshDirectiveLine").textContent = JSON.stringify(data.last_directive);
-      }
+      applyDshSnapshotToDom(data);
     } catch {
       // 静默容错
     }
@@ -965,6 +1051,7 @@
         ? state.allAgents
         : state.allAgents.filter((a) => (a.capabilities || []).includes(state.filterCap));
     renderAgents(false);
+    renderCoordinatorSelectors();
     renderSlots(false);
     renderPipelineView();
   }
@@ -1867,6 +1954,7 @@
     initConfirmModal();
     initDetailDrawer();
     initWorkbench();
+    initCoordinatorSwitcher();
     initMobileRemoteModal();
     initViewModeAndSettings();
 
