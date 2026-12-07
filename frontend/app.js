@@ -1467,8 +1467,8 @@
       if (!silent) {
         showToast(
           resolved === "developer"
-            ? "已切换至「开发者看板（完整调试版）」"
-            : "已切换至「流水线视图（日常清晰版）」",
+            ? "已切换至「开发者看板（完整调试）」"
+            : "已切换至「流水线视图（推荐）」",
           "info",
           2400
         );
@@ -1534,11 +1534,11 @@
 
     // 顶部全局进度条与状态徽章
     if (!task) {
-      $("plProgressHeadline").textContent = `当前进度 0/${total}：${CM.mapStatus("IDLE")}（输入需求即可一键派活）`;
+      $("plProgressHeadline").textContent = `当前进度 0/${total}：${CM.mapStatus("IDLE")}`;
     } else if (upperStatus === "COMPLETED") {
       $("plProgressHeadline").textContent = `当前进度 ${total}/${total}：${CM.mapStatus("COMPLETED")}`;
     } else {
-      $("plProgressHeadline").textContent = `当前进度 ${currentStepNum}/${total}：${activeRole.title} · ${mappedStatusText}`;
+      $("plProgressHeadline").textContent = `当前进度 ${currentStepNum}/${total}：${mappedStatusText}`;
     }
 
     const pct = upperStatus === "COMPLETED"

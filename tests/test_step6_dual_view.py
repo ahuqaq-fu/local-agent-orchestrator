@@ -83,12 +83,12 @@ class Step6DualViewAndSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="settingsModal"', html)
         self.assertIn('id="blackboxDrawer"', html)
         self.assertIn("查看底层日志与原始协议", html)
-        self.assertIn("流水线视图（日常清晰版）", html)
-        self.assertIn("开发者看板（完整调试版）", html)
+        self.assertIn("流水线视图（推荐）", html)
+        self.assertIn("开发者看板（完整调试）", html)
         self.assertIn("Ctrl+Shift+D", html)
         self.assertNotRegex(html, r'(?:src|href)\s*=\s*["\']https?://')
 
-        # 核对全套大白话文案映射字典
+        # 核对全套中文业务状态翻译字典与文案映射
         required_phrases = [
             "任务总管",
             "方案规划师（agy · 拆解与终审）",
@@ -96,11 +96,11 @@ class Step6DualViewAndSettingsTests(unittest.IsolatedAsyncioTestCase):
             "质检监工（dsh · 仅核对标准，无修改权）",
             "等待拆解",
             "正在施工",
-            "质检监工核验中",
-            "质检拦截（已打回重写）",
+            "DSH 质检核验中",
+            "DSH 质检拦截（已打回重写）",
             "等待你拍板",
             "已验收归档",
-            "额度已满（冷却中）",
+            "节点限额冷却中",
             "一键派活",
             "拍板放行",
             "打回返工",
