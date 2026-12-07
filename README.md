@@ -1,52 +1,49 @@
-# 流水线协同 (Local Agent Orchestrator)
+# mobirail（原流水线协同）
 
-面向 Windows 用户的纯本地多 Agent 可视化编排桌面软件，内置原生无黑框桌面窗口与离线 Bento Grid 积木工作台。
+面向 Windows 用户的纯本地多 Agent 可视化编排桌面软件，内置原生无黑框桌面窗口、系统托盘后台挂活与 100% 离线 Bento Grid 工作台。
 
-## 核心特点
+---
 
-- **纯本地运行**：仅监听本机 `127.0.0.1:12450`，零外部中转服务器，前端 100% 离线可用（无任何外部 CDN）。
-- **三种正规接入方式**：
-  - **云端模型 API（BYOK）**：内置 DeepSeek、豆包、通义千问、Google Gemini、OpenAI、OpenRouter、Ollama 与自定义兼容接口；API Key 加密存入 Windows 系统凭据库，绝不明文写入数据库。
-  - **本机服务扫描**：并发探测 `127.0.0.1` 常见本地端口（Ollama、ComfyUI、LM Studio 等），一键接入。
-  - **本地软件 / 脚本**：支持接入本地 `.exe` / `.py` / `.bat` / `.cmd` 与 CLI 工具，支持含中文与空格路径。
-- **积木排班与自动接力**：
-  - 拖拽步骤调整顺序，将工具卡片拖入步骤槽位时实时校验能力标签。
-  - 按步骤动态注入 `/skill` 岗位指南（`skills_builtin/`），支持遇到限流或超时自动冷却并切换备用工具顶班。
-  - 运行期间自动锁定画布防误触，支持一键「紧急停止」立刻终止整个子进程树。
-- **手机扫码遥控（iPhone / 安卓通用）**：基于 `ntfy` 收发双频道隔离，支持手机自带相机扫码查看进度，并远程点击「放行下一步」或「立即停止」。
+## ⬇️ 直接下载正式第一版（v1.0.0 · Windows 64 位）
 
-## 使用前需要准备
+- **正式第一版 Release 页面（含安装版 `.exe` 与绿色便携版 `.zip`）**：
+  https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/tag/v1.0.0
+- **标准安装版直链（推荐，双击安装）**：
+  https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/download/v1.0.0/mobirail-Setup-v1.0.0.exe
+- **绿色免安装便携版直链（解压即用）**：
+  https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/download/v1.0.0/mobirail-v1.0.0-win64-portable.zip
+- **历史研发归档（1.0.0 之前演进汇总）**：
+  https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/tag/v0.9.0-beta
 
-1. **Windows 10 / 11（64 位）**（安装包免 Python 环境，直接安装即可运行）。
-2. **至少 1 个执行工具**（三选一，可混搭）：
-   - 任意主流云端大模型 API Key（如 DeepSeek、通义千问、Gemini、OpenAI 等）；
-   - 本机运行的 Ollama / LM Studio / ComfyUI 等本地服务（免费离线）；
-   - 本机已有的脚本或命令行工具。
-3. **可选**：一部联网手机（用于接收进度通知与远程放行/紧急停止）。
+> **数据保护**：所有历史问题、成果档案与用户配置默认保存在 `%LOCALAPPDATA%\LocalAgentOrchestrator\data\`，覆盖升级不会丢失数据。
 
-## 下载与安装
+---
 
-前往本仓库 **Releases** 页面下载最新 Windows 安装包（如 `LocalAgentOrchestrator-Setup-v4.1.0.exe`），双击安装即可使用（历史版本均在 Releases 中保留）。
+## 核心特性
 
-用户数据默认保存在 `%LOCALAPPDATA%\LocalAgentOrchestrator\data\`，覆盖升级不会丢失已有配置和记录。
+1. **后台托盘挂活 & 点击关闭不彻底退出**：点击右上角 `×` 自动隐藏至右下角系统托盘保持引擎与手机遥控在线；单击/双击托盘或任务栏固定图标秒速唤回；右键托盘可「彻底退出程序」。
+2. **稳定固定任务栏**：配置专属 Windows `AppUserModelID (MobiRail.Desktop.App)`，右键任务栏图标固定后窗口合一不分裂。
+3. **主界面「保留的历史问题与成果」专属档案区**：永久保存所有历史提问，支持关键词搜索、点击回看完整成果、一键再次提问、一键导出 `.md` 文档与单条删除。
+4. **独立全局协调员（可自由切换）+ 4 大标准业务岗位**：需求分析员 → 工作实干家 → 文案编辑员 → 审查员，协调员权限代码级锁定。
+5. **零硬编码动态 PIN 安全体系**：首次未设 PIN 自动安全锁定；前端自主设定/修改个人 PIN（弱口令拦截 + 连续 5 次输错锁定 5 分钟），改 PIN 后旧码立刻作废。
+6. **手机 `ntfy` 场景化动态 3 按钮弹窗 + 非阻塞自动跳过 + 全量 16 指令路由**：支持按节点配置弹窗询问与超时自动跳过秒数（SQLite 原子并发锁），支持侦察、验收（AI 四段式体检简报 ≤1200 字）、干预及交付（`< 15 MB` 成果压缩包附件直传手机）。
+7. **100% 离线桌面体验**：Bento × Neobrutalism × Neumorphism × FLIP 离线前端、双视图切换（`Ctrl + Shift + D`）、Windows 全静默无黑框 CLI 执行与 Playwright 网页端 AI 池。
 
-## 源码运行与打包
+---
+
+## 源码运行与本地打包
 
 ```powershell
-# 安装依赖
+# 安装基础依赖
 pip install -r requirements.txt
 
-# 启动原生桌面窗口（或加 --headless 仅启动本地引擎）
+# 如需启用网页端 AI（Playwright 自动化驱动），可选安装：
+pip install playwright requests
+playwright install chromium
+
+# 启动原生桌面窗口（加 --headless 仅运行本地引擎）
 python run.py
 
-# 运行全量回归测试（第 1~4 步共 20 项）
-python tests/test_step1.py
-python tests/test_step2.py
-python tests/test_step3.py
-python tests/test_step4.py
-
-# 打包为 Windows 免环境独立目录（--onedir --noconsole）
+# 本地打包 Windows 安装版
 python build/build_windows.py
 ```
-
-随后可使用 Inno Setup 编译 `build/installer.iss` 生成 `dist/installer/LocalAgentOrchestrator-Setup-v4.0.0.exe`。
