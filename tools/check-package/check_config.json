@@ -1,0 +1,79 @@
+{
+  "version": "1.0.0",
+  "default_install_dir": "E:\\mobirail",
+  "health_url": "http://127.0.0.1:12450/health",
+  "expected_health_version": "1.0.0",
+  "process_name": "mobirail.exe",
+  "hash_files": [
+    "frontend/app.js",
+    "frontend/index.html",
+    "frontend/style.css",
+    "frontend/copy_mapping.js",
+    "frontend/flip_animator.js",
+    "frontend/favicon.ico",
+    "frontend/app_icon.png",
+    "assets/app_icon.ico",
+    "skills_builtin/00_dsh_coordinator.md",
+    "skills_builtin/01_requirement_analyst.md",
+    "skills_builtin/02_worker.md",
+    "skills_builtin/03_copy_editor.md",
+    "skills_builtin/04_reviewer_pro.md"
+  ],
+  "features": [
+    {
+      "id": 1,
+      "title": "后台托盘挂活 & 点击关闭不彻底退出",
+      "checks": [
+        { "file": "run.py", "patterns": ["window.events.closing", "window.hide()", "彻底退出程序", "internal/show-window"] },
+        { "file": "frontend/index.html", "patterns": ["quitAppBtn"] },
+        { "file": "frontend/app.js", "patterns": ["/api/system/quit"] },
+        { "file": "app/routers/system.py", "patterns": ["@router.post(\"/quit\")"] }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "稳定固定任务栏",
+      "checks": [
+        { "file": "run.py", "patterns": ["MobiRail.Desktop.App", "SetCurrentProcessExplicitAppUserModelID"] },
+        { "file": "build/installer.iss", "patterns": [{ "p": "AppUserModelID: \"MobiRail.Desktop.App\"", "min": 3 }] }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "历史问题与成果档案区",
+      "checks": [
+        { "file": "frontend/index.html", "patterns": ["plHistoryPod", "devHistoryPod", "plHistorySearch", "devHistorySearch"] },
+        { "file": "frontend/app.js", "patterns": ["data-hist-act=\"reuse\"", "data-hist-act=\"export\"", "data-hist-act=\"delete\""] },
+        { "file": "app/routers/tasks.py", "patterns": ["@router.get(\"/{task_id}/export\")"] }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "零硬编码动态 PIN + 防暴力破解",
+      "checks": [
+        { "file": "app/ntfy_service.py", "patterns": ["PIN_MAX_FAILURES = 5", "PIN_LOCKOUT_SECONDS = 300", "WEAK_PINS", "get_remote_pin", "pin_not_configured", "set_remote_pin"] }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "ntfy 3 按钮弹窗 + 非阻塞跳过 + 指令路由",
+      "checks": [
+        { "file": "app/ntfy_service.py", "patterns": ["SCENE_BUTTON_MAP", "custom_buttons"] },
+        { "file": "app/orchestrator.py", "patterns": ["claim_gate_decision", "timeout_auto_skip"] },
+        { "file": "app/remote_commands.py", "patterns": ["MAX_BRIEF_REPORT_CHARS: int = 1200", "MAX_NTFY_ATTACHMENT_BYTES: int = 15 * 1024 * 1024", "def parse_remote_command"] }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "离线前端 + 无黑框 CLI + 可切换协调员",
+      "checks": [
+        { "file": "frontend/index.html", "patterns": ["bento-shell", "neo-card"] },
+        { "file": "frontend/app.js", "patterns": ["e.ctrlKey && e.shiftKey", "toLowerCase() === \"d\""] },
+        { "file": "frontend/flip_animator.js", "patterns": [] },
+        { "file": "build/build_windows.py", "patterns": ["--noconsole"] },
+        { "file": "app/adapters/cli_mcp.py", "patterns": ["CREATE_NO_WINDOW"] },
+        { "file": "app/routers/system.py", "patterns": ["@router.put(\"/dsh-coordinator\")"] }
+      ]
+    }
+  ]
+}
