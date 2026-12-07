@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import sys
 import time
@@ -11,6 +12,84 @@ from pathlib import Path
 
 from app.adapters.base import BaseAdapter, ExecuteResult, TestResult, clean_output
 from app.error_translator import translate_exception
+
+
+def _common_cli_search_dirs(extra_dirs: list[Path] | None = None) -> list[Path]:
+    """返回 Windows 下常见的 CLI 安装目录（npm 全局、Antigravity、用户本地 bin 等）。"""
+    dirs: list[Path] = []
+    if extra_dirs:
+        dirs.extend(extra_dirs)
+    appdata = os.environ.get("APPDATA")
+    localappdata = os.environ.get("LOCALAPPDATA")
+    home = Path.home()
+    candidates = [
+        Path(appdata) / "npm" if appdata else None,
+        Path(localappdata) / "agy" / "bin" if localappdata else None,
+        Path(localappdata) / "Programs" / "Ollama" if localappdata else None,
+        Path(localappdata) / "Programs" / "WorkBuddy" if localappdata else None,
+        home / ".local" / "bin",
+        home / ".npm-global",
+    ]
+    for item in candidates:
+        if item and item.exists() and item.is_dir():
+            dirs.append(item)
+    return dirs
+
+
+def resolve_cli_executable(raw: str, *, extra_dirs: list[Path] | None = None) -> Path | None:
+    """
+    智能解析本地命令行程序路径：
+    1. 绝对/相对文件存在时直接返回；
+    2. 在系统 PATH 与常见 npm/CLI 目录下通过 shutil.which() 优先解析 .exe / .cmd / .bat；
+    3. 若命中无扩展名或 .ps1 的 npm shim，优先切换为同目录 .cmd / .exe，避免 Windows 下 WinError 193 / FileNotFoundError。
+    """
+    cleaned = str(raw or "").strip().strip('"').strip("'")
+    if not cleaned:
+        return None
+
+    direct = Path(cleaned)
+    if direct.exists() and direct.is_file():
+        return direct.resolve()
+
+    search_dirs = _common_cli_search_dirs(extra_dirs)
+    path_parts = [str(d) for d in search_dirs]
+    env_path = os.environ.get("PATH", "")
+    if env_path:
+        path_parts.append(env_path)
+    combined_path = os.pathsep.join(path_parts)
+
+    win_exts = (".exe", ".cmd", ".bat", ".com")
+    has_ext = bool(Path(cleaned).suffix)
+
+    # 先按优先可执行扩展名查找，避免 Windows 下 npm 命令误命中无扩展名 bash 脚本或 .ps1
+    if sys.platform == "win32" and not has_ext:
+        for ext in win_exts:
+            hit = shutil.which(f"{cleaned}{ext}", path=combined_path)
+            if hit:
+                return Path(hit).resolve()
+
+    found = shutil.which(cleaned, path=combined_path)
+    if found:
+        found_path = Path(found).resolve()
+        if sys.platform == "win32" and found_path.suffix.lower() not in (*win_exts, ".py"):
+            for ext in win_exts:
+                sibling = found_path.with_suffix(ext)
+                if sibling.exists() and sibling.is_file():
+                    return sibling.resolve()
+        return found_path
+
+    # 兜底：在额外目录中直接匹配文件名
+    for directory in search_dirs:
+        if has_ext:
+            candidate = directory / cleaned
+            if candidate.exists() and candidate.is_file():
+                return candidate.resolve()
+        else:
+            for ext in (*win_exts, ".py", ""):
+                candidate = directory / f"{cleaned}{ext}"
+                if candidate.exists() and candidate.is_file():
+                    return candidate.resolve()
+    return None
 
 
 def _extract_cli_text(raw_stdout: str) -> str:
@@ -64,12 +143,9 @@ class CliMcpAdapter(BaseAdapter):
         raw = str(self.endpoint_config.get("command_path") or "").strip().strip('"').strip("'")
         if not raw:
             raise FileNotFoundError("未填写本地程序路径")
-        candidate = Path(raw)
-        if candidate.exists():
-            return candidate.resolve()
-        found = shutil.which(raw)
-        if found:
-            return Path(found).resolve()
+        resolved = resolve_cli_executable(raw)
+        if resolved is not None:
+            return resolved
         raise FileNotFoundError(f"找不到指定的本地程序文件: {raw}")
 
     def _build_exec_argv(self, resolved_path: Path, args: list[str]) -> list[str]:

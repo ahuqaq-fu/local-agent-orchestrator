@@ -7,7 +7,15 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 AdapterType = Literal["official_api", "local_http", "cli_mcp"]
-CapabilityTag = Literal["text", "reasoning", "coding", "vision", "desktop"]
+CapabilityTag = Literal[
+    "text",
+    "reasoning",
+    "coding",
+    "vision",
+    "desktop",
+    "routing",
+    "reporting",
+]
 AgentStatus = Literal["idle", "busy", "cooldown", "disabled"]
 
 
@@ -233,3 +241,16 @@ class TaskSummaryItem(BaseModel):
 class NtfyConfigUpdateRequest(BaseModel):
     server_url: str | None = Field(default=None, description="ntfy 服务器地址（默认 https://ntfy.sh）")
     enabled: bool | None = Field(default=None, description="是否开启手机扫码遥控与推送")
+
+
+class FetchModelsRequest(BaseModel):
+    base_url: str = Field(..., min_length=4, description="云端或本机兼容接口 Base URL")
+    api_key: str | None = Field(default=None, description="可选 API 密钥")
+    timeout_sec: int = Field(default=15, ge=3, le=60, description="拉取超时秒数")
+
+
+class FetchModelsResponse(BaseModel):
+    ok: bool
+    models: list[str] = Field(default_factory=list)
+    count: int = 0
+    message: str = ""

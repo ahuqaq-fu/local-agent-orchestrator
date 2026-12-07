@@ -34,6 +34,8 @@
           <button type="button" class="pill" data-cap="coding">代码</button>
           <button type="button" class="pill" data-cap="vision">看图</button>
           <button type="button" class="pill" data-cap="desktop">桌面</button>
+          <button type="button" class="pill" data-cap="routing">路由</button>
+          <button type="button" class="pill" data-cap="reporting">汇报</button>
         </div>
         <div class="stats-chip" id="headerStats">已添加 0 个 · 可用 0 个</div>
       </div>
@@ -112,7 +114,10 @@
               <h2 class="card-title">我的工具箱</h2>
               <p class="card-sub">把工具拖到右侧步骤中即可指派</p>
             </div>
-            <button type="button" class="btn btn-primary btn-sm" id="openAddToolBtn">+ 添加工具</button>
+            <div class="head-actions">
+              <button type="button" class="btn btn-soft btn-sm" id="refreshAgentsBtn" title="刷新工具列表">刷新</button>
+              <button type="button" class="btn btn-primary btn-sm" id="openAddToolBtn">+ 接入新工具</button>
+            </div>
           </div>
 
           <!-- 置顶可拖拽：自动分配 -->
@@ -137,8 +142,8 @@
 
           <div id="agentEmptyState" class="empty-box hidden">
             <div class="empty-title">还没有添加工具</div>
-            <p class="empty-desc">点击上方「+ 添加工具」，接入常用的云端模型、本机服务或脚本。</p>
-            <button type="button" class="btn btn-primary btn-sm" id="emptyAddToolBtn">添加第一个工具</button>
+            <p class="empty-desc">点击上方「+ 接入新工具」，支持云端品牌批量拉取、免密钥 CLI（Gemini / Antigravity）及专属助手自动扫描。</p>
+            <button type="button" class="btn btn-primary btn-sm" id="emptyAddToolBtn">一键发现并接入工具</button>
           </div>
         </section>
       </div>
@@ -204,164 +209,241 @@
     </main>
   </div>
 
-  <!-- 弹窗 1：添加工具 -->
+  <!-- 弹窗 1：全模型一键发现与批量接入中心 -->
   <div class="modal-backdrop hidden" id="addToolModal" role="dialog" aria-modal="true" aria-labelledby="addToolModalTitle">
-    <div class="modal-card modal-wide">
+    <div class="modal-card modal-xl">
       <div class="modal-head">
         <div>
-          <h3 id="addToolModalTitle">添加工具</h3>
-          <p class="modal-sub">支持官方 API、本机运行的服务以及本地脚本程序。</p>
+          <h3 id="addToolModalTitle">全模型一键发现与批量接入中心</h3>
+          <p class="modal-sub">选品牌填 Key 自动拉取批量勾选，或一键扫描本机免密钥 CLI、dsh、WorkBuddy 与本地模型。</p>
         </div>
         <button type="button" class="btn-icon-close" id="closeAddToolBtn" aria-label="关闭">×</button>
       </div>
 
       <div class="tabs-bar" role="tablist">
-        <button type="button" class="tab-btn active" data-tab="official" role="tab" aria-selected="true">云端模型 API</button>
-        <button type="button" class="tab-btn" data-tab="local" role="tab" aria-selected="false">本机服务扫描</button>
-        <button type="button" class="tab-btn" data-tab="cli" role="tab" aria-selected="false">本地软件 / 脚本</button>
+        <button type="button" class="tab-btn active" data-tab="cloud" role="tab" aria-selected="true">
+          云端模型（品牌卡片墙 + 自动拉取）
+        </button>
+        <button type="button" class="tab-btn" data-tab="local" role="tab" aria-selected="false">
+          本机与专属工具（免密钥 CLI / dsh / WorkBuddy / Ollama）
+        </button>
       </div>
 
-      <!-- Tab 1：云端模型 API -->
-      <div class="tab-pane active" id="pane-official">
+      <!-- 标签页 1：云端模型（品牌卡片墙 + 自动拉取批量勾选） -->
+      <div class="tab-pane active" id="pane-cloud">
+        <div class="category-bar" id="presetCategoryBar" role="group" aria-label="厂商分类"></div>
+        <div class="vendor-wall" id="vendorCardGrid"></div>
+
+        <div class="guide-banner" id="vendorGuideBanner">
+          点击上方任意品牌卡片，系统会自动填入官方接口地址与常用模型。
+        </div>
+
         <form id="officialForm" class="form-stack">
+          <!-- 核心第 1 步：粘贴 API Key + 自动拉取 -->
           <div class="form-row">
-            <label for="vendorPresetSelect">选择平台</label>
-            <select id="vendorPresetSelect" class="input"></select>
-          </div>
-
-          <div class="guide-banner" id="vendorGuideBanner">
-            选择常用平台后，会自动填入接口地址和默认模型。
-          </div>
-
-          <div class="form-grid-2">
-            <div class="form-row">
-              <label for="offName">工具名称</label>
-              <input id="offName" class="input" type="text" required placeholder="例如：DeepSeek 写作" />
-            </div>
-            <div class="form-row">
-              <label for="offModel">模型名称</label>
-              <input id="offModel" class="input" type="text" required placeholder="例如：deepseek-chat" />
+            <label for="offApiKey" class="label-with-tag">
+              <span>API 密钥（API Key）</span>
+              <span class="field-tag tag-req" id="apiKeyReqTag">必填</span>
+              <span class="field-explain">从所选厂商控制台复制的密钥，加密保存在本机系统凭据中</span>
+            </label>
+            <div class="input-group">
+              <input id="offApiKey" class="input" type="password" autocomplete="off" placeholder="粘贴该平台的 API Key，然后点右侧「自动获取模型列表」" />
+              <button type="button" class="btn btn-soft btn-sm" id="toggleApiKeyBtn">显示</button>
+              <button type="button" class="btn btn-accent btn-sm" id="fetchModelsBtn">自动获取模型列表</button>
             </div>
           </div>
 
+          <!-- 自动拉取的模型多选面板 -->
+          <div id="fetchedModelsPanel" class="fetched-panel hidden">
+            <div class="fetched-head">
+              <div class="fetched-title-group">
+                <strong>账号可用模型清单</strong>
+                <span class="hint-text" id="selectedModelsCount">已选 0 个</span>
+              </div>
+              <div class="head-actions">
+                <input id="modelSearchInput" class="input input-sm" type="text" placeholder="搜索模型，如 gemini / deepseek / gpt..." style="width:230px" />
+                <button type="button" class="btn btn-soft btn-xs" id="selectAllModelsBtn">全选当前</button>
+                <button type="button" class="btn btn-soft btn-xs" id="clearModelsBtn">清空</button>
+              </div>
+            </div>
+            <div id="fetchedModelsList" class="model-check-grid"></div>
+            <div class="fetched-footer">
+              <span class="hint-text">勾选多个模型后点击右侧按钮，将批量生成独立工具卡片并自动测通</span>
+              <button type="button" class="btn btn-primary btn-sm" id="batchImportBtn">一键批量接入</button>
+            </div>
+          </div>
+
+          <!-- 自动填入参数区（均标明用途，方便核对或直接单模型保存） -->
           <div class="form-grid-2">
             <div class="form-row">
-              <label for="offBaseUrl">接口地址</label>
+              <label for="offBaseUrl" class="label-with-tag">
+                <span>接口地址（Base URL）</span>
+                <span class="field-tag tag-auto">选品牌自动填入</span>
+              </label>
               <input id="offBaseUrl" class="input" type="url" required placeholder="https://api.deepseek.com/v1" />
             </div>
             <div class="form-row">
-              <label for="offTimeout">超时时间（秒）</label>
-              <input id="offTimeout" class="input" type="number" min="5" max="300" value="60" />
+              <label for="offModel" class="label-with-tag">
+                <span>单个模型代号</span>
+                <span class="field-tag tag-auto">已填默认模型</span>
+              </label>
+              <input id="offModel" class="input" type="text" required placeholder="例如：deepseek-chat / gemini-2.5-pro" />
+            </div>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label for="offName" class="label-with-tag">
+                <span>显示名称（自定义昵称）</span>
+                <span class="field-tag tag-opt">可随意修改</span>
+              </label>
+              <input id="offName" class="input" type="text" required placeholder="例如：DeepSeek 写作主力" />
+            </div>
+            <div class="form-row">
+              <label for="offTimeout" class="label-with-tag">
+                <span>单步超时（秒）</span>
+                <span class="field-tag tag-opt">默认 60</span>
+              </label>
+              <input id="offTimeout" class="input" type="number" min="5" max="600" value="60" />
             </div>
           </div>
 
           <div class="form-row">
-            <label for="offApiKey">API 密钥</label>
-            <div class="input-group">
-              <input id="offApiKey" class="input" type="password" autocomplete="off" placeholder="粘贴你的 API Key" />
-              <button type="button" class="btn btn-soft btn-sm" id="toggleApiKeyBtn">显示</button>
-            </div>
-          </div>
-
-          <div class="form-row">
-            <label>能力标签</label>
+            <label class="label-with-tag">
+              <span>能力标签</span>
+              <span class="field-tag tag-auto">已按平台勾选</span>
+              <span class="field-explain">决定该模型可以被拖入右侧哪些步骤，以及自动顶班范围</span>
+            </label>
             <div class="cap-checks" id="offCaps"></div>
           </div>
 
           <div class="form-footer">
-            <span class="hint-text">密钥加密保存在你的电脑本地，不会上传第三方</span>
-            <button type="submit" class="btn btn-primary" id="offSubmitBtn">保存工具</button>
+            <span class="hint-text">如已用上方「一键批量接入」，无需再点右侧单模型保存</span>
+            <button type="submit" class="btn btn-primary" id="offSubmitBtn">保存当前单个模型</button>
           </div>
         </form>
       </div>
 
-      <!-- Tab 2：本机服务扫描 -->
+      <!-- 标签页 2：本机与专属工具（一键扫描全自动识别） -->
       <div class="tab-pane" id="pane-local">
-        <div class="local-toolbar">
-          <p class="hint-text">自动检测本机常用端口（Ollama、ComfyUI、LM Studio 等）。</p>
-          <div class="head-actions">
-            <button type="button" class="btn btn-primary btn-sm" id="scanLocalBtn">扫描本机服务</button>
-            <button type="button" class="btn btn-soft btn-sm" id="manualLocalBtn">手动填写</button>
+        <div class="discover-toolbar">
+          <div>
+            <strong style="font-size:13.5px;color:#0f172a">一键自动发现本机免密钥通道与专属工具</strong>
+            <p class="hint-text" style="margin:2px 0 0">Google AI Pro 等订阅会员无需 API Key，扫描到 Google Gemini CLI / Antigravity CLI 后点「一键接入」即可直接使用账号额度。</p>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" id="rescanLocalBtn">重新扫描本机工具</button>
+        </div>
+
+        <div class="discover-sections">
+          <!-- 分组 1：专属助手（dsh / WorkBuddy） -->
+          <div class="discover-group">
+            <div class="discover-group-head">
+              <span class="group-title">专属助手（dsh / WorkBuddy）</span>
+              <span class="group-count" id="countDedicated">0 项</span>
+            </div>
+            <div id="discoverDedicatedList" class="discover-list">
+              <div class="scan-empty">正在扫描本机 dsh、WorkBuddy 与 8787 / 8790 桥接端口...</div>
+            </div>
+          </div>
+
+          <!-- 分组 2：免密钥官方 CLI -->
+          <div class="discover-group">
+            <div class="discover-group-head">
+              <span class="group-title">免密钥官方 CLI（Antigravity / Gemini / Claude / Codex）</span>
+              <span class="group-count" id="countCli">0 项</span>
+            </div>
+            <div id="discoverCliList" class="discover-list">
+              <div class="scan-empty">正在检测本机已安装的官方 CLI...</div>
+            </div>
+          </div>
+
+          <!-- 分组 3：本机开源模型（Ollama / LM Studio） -->
+          <div class="discover-group">
+            <div class="discover-group-head">
+              <span class="group-title">本机模型（Ollama / LM Studio）</span>
+              <span class="group-count" id="countLocalModel">0 项</span>
+            </div>
+            <div id="discoverModelList" class="discover-list">
+              <div class="scan-empty">正在探测本机 Ollama (11434) 与 LM Studio (1234) 已下载模型...</div>
+            </div>
           </div>
         </div>
 
-        <div id="scanResults" class="scan-results">
-          <div class="scan-empty">点击「扫描本机服务」查找电脑上正在运行的本地 AI 服务。</div>
-        </div>
+        <!-- 底部兜底：手动填写程序路径或本地端口 -->
+        <details class="manual-fallback-box">
+          <summary>手动填写自定义本地程序、脚本或本机 127.0.0.1 端口（兜底入口）</summary>
+          <div class="manual-fallback-grid">
+            <!-- 手动本地 CLI / 脚本 -->
+            <form id="cliForm" class="manual-subform">
+              <div class="subform-title">手动接入本地程序 / 脚本</div>
+              <div class="form-row">
+                <label for="cliPath" class="label-with-tag">
+                  <span>程序路径或短命令</span>
+                  <span class="field-tag tag-req">必填</span>
+                </label>
+                <div class="input-group">
+                  <input id="cliPath" class="input input-sm" type="text" required placeholder="填 agy / gemini / .exe / .py / .cmd 路径" />
+                  <button type="button" class="btn btn-soft btn-xs" id="pickFileBtn">浏览文件</button>
+                </div>
+              </div>
+              <div class="form-grid-2">
+                <div class="form-row">
+                  <label for="cliName" class="label-with-tag"><span>显示名称</span><span class="field-tag tag-req">必填</span></label>
+                  <input id="cliName" class="input input-sm" type="text" required placeholder="例如：本地处理脚本" />
+                </div>
+                <div class="form-row">
+                  <label for="cliTimeout" class="label-with-tag"><span>超时（秒）</span><span class="field-tag tag-opt">默认 120</span></label>
+                  <input id="cliTimeout" class="input input-sm" type="number" min="5" max="600" value="120" />
+                </div>
+              </div>
+              <div class="form-row">
+                <label for="cliArgs" class="label-with-tag">
+                  <span>启动参数</span>
+                  <span class="field-tag tag-opt">可选，可用 {prompt}</span>
+                </label>
+                <input id="cliArgs" class="input input-sm" type="text" placeholder="例如：-p {prompt}（留空则通过标准输入传入）" />
+              </div>
+              <div class="form-row">
+                <label class="label-with-tag"><span>能力标签</span></label>
+                <div class="cap-checks" id="cliCaps"></div>
+              </div>
+              <div class="form-footer">
+                <span class="hint-text">自动兼容 .cmd / .bat / .py 与中文路径</span>
+                <button type="submit" class="btn btn-primary btn-sm" id="cliSubmitBtn">添加本地程序</button>
+              </div>
+            </form>
 
-        <form id="localForm" class="quick-attach-box hidden">
-          <div class="qa-head">
-            <strong id="qaTitle">接入本机服务</strong>
-            <button type="button" class="btn btn-soft btn-sm" id="qaCancelBtn">收起</button>
+            <!-- 手动本机端口 -->
+            <form id="localForm" class="manual-subform">
+              <div class="subform-title">手动接入本机 HTTP 端口</div>
+              <div class="form-row">
+                <label for="locBaseUrl" class="label-with-tag">
+                  <span>本机地址（仅限 127.0.0.1）</span>
+                  <span class="field-tag tag-req">必填</span>
+                </label>
+                <input id="locBaseUrl" class="input input-sm" type="url" required placeholder="http://127.0.0.1:8787" />
+              </div>
+              <div class="form-grid-2">
+                <div class="form-row">
+                  <label for="locName" class="label-with-tag"><span>显示名称</span><span class="field-tag tag-req">必填</span></label>
+                  <input id="locName" class="input input-sm" type="text" required placeholder="例如：本机桥接服务" />
+                </div>
+                <div class="form-row">
+                  <label for="locTimeout" class="label-with-tag"><span>超时（秒）</span><span class="field-tag tag-opt">默认 60</span></label>
+                  <input id="locTimeout" class="input input-sm" type="number" min="5" max="600" value="60" />
+                </div>
+              </div>
+              <div class="form-row">
+                <label class="label-with-tag"><span>能力标签</span></label>
+                <div class="cap-checks" id="locCaps"></div>
+              </div>
+              <div class="form-footer">
+                <span class="hint-text">严格限制仅访问本机回环端口</span>
+                <button type="submit" class="btn btn-primary btn-sm" id="locSubmitBtn">添加本机端口</button>
+              </div>
+            </form>
           </div>
-          <div class="form-grid-2">
-            <div class="form-row">
-              <label for="locName">工具名称</label>
-              <input id="locName" class="input" type="text" required placeholder="例如：本机 Ollama" />
-            </div>
-            <div class="form-row">
-              <label for="locBaseUrl">本机地址</label>
-              <input id="locBaseUrl" class="input" type="url" required placeholder="http://127.0.0.1:11434" />
-            </div>
-          </div>
-          <div class="form-grid-2">
-            <div class="form-row">
-              <label for="locTimeout">超时时间（秒）</label>
-              <input id="locTimeout" class="input" type="number" min="5" max="300" value="30" />
-            </div>
-            <div class="form-row">
-              <label>能力标签</label>
-              <div class="cap-checks" id="locCaps"></div>
-            </div>
-          </div>
-          <div class="form-footer">
-            <span class="hint-text">仅支持访问本机 127.0.0.1 地址</span>
-            <button type="submit" class="btn btn-primary btn-sm" id="locSubmitBtn">保存工具</button>
-          </div>
-        </form>
-      </div>
-
-      <!-- Tab 3：本地软件 / 脚本 -->
-      <div class="tab-pane" id="pane-cli">
-        <form id="cliForm" class="form-stack">
-          <div class="guide-banner">
-            可接入本地 Python / 批处理脚本、Antigravity CLI 或其他本地可执行程序。
-          </div>
-
-          <div class="form-row">
-            <label for="cliPath">程序或脚本路径</label>
-            <div class="input-group">
-              <input id="cliPath" class="input" type="text" required placeholder="选择 .exe / .py / .bat / .cmd 文件" />
-              <button type="button" class="btn btn-soft btn-sm" id="pickFileBtn">选择文件...</button>
-            </div>
-          </div>
-
-          <div class="form-grid-2">
-            <div class="form-row">
-              <label for="cliName">工具名称</label>
-              <input id="cliName" class="input" type="text" required placeholder="例如：文档整理脚本" />
-            </div>
-            <div class="form-row">
-              <label for="cliTimeout">超时时间（秒）</label>
-              <input id="cliTimeout" class="input" type="number" min="5" max="300" value="60" />
-            </div>
-          </div>
-
-          <div class="form-row">
-            <label for="cliArgs">启动参数（可选，可用 {prompt} 代表任务内容）</label>
-            <input id="cliArgs" class="input" type="text" placeholder="留空则直接通过标准输入传入内容" />
-          </div>
-
-          <div class="form-row">
-            <label>能力标签</label>
-            <div class="cap-checks" id="cliCaps"></div>
-          </div>
-
-          <div class="form-footer">
-            <span class="hint-text">支持含中文和空格的文件路径</span>
-            <button type="submit" class="btn btn-primary" id="cliSubmitBtn">保存工具</button>
-          </div>
-        </form>
+        </details>
       </div>
     </div>
   </div>

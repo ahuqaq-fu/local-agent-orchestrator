@@ -1,4 +1,4 @@
-/* 流水线协同 · 前端交互逻辑（100% 离线原生 ES6） */
+/* 流水线协同 · Bento 工作台与全模型一键发现批量接入前端逻辑（100% 离线原生 ES6） */
 
 (() => {
   "use strict";
@@ -9,6 +9,8 @@
     { key: "coding", label: "代码" },
     { key: "vision", label: "看图" },
     { key: "desktop", label: "桌面" },
+    { key: "routing", label: "路由" },
+    { key: "reporting", label: "汇报" },
   ];
 
   const CAP_LABEL_MAP = Object.fromEntries(CAPABILITIES.map((c) => [c.key, c.label]));
@@ -20,7 +22,13 @@
 
   const state = {
     token: "",
+    categories: [],
     presets: [],
+    activeCategory: "global",
+    activePresetId: null,
+    fetchedModels: [],
+    selectedModels: new Set(),
+    discovered: { dedicated_tools: [], official_clis: [], local_models: [] },
     agents: [],
     allAgents: [],
     filterCap: "all",
@@ -47,7 +55,7 @@
       .replaceAll("'", "&#39;");
   }
 
-  function showToast(message, type = "info", duration = 3400) {
+  function showToast(message, type = "info", duration = 3600) {
     const container = $("toastContainer");
     const el = document.createElement("div");
     el.className = `toast ${type}`;
@@ -104,7 +112,7 @@
     return checked.length ? checked : ["text"];
   }
 
-  // -------- 能力校验 --------
+  // -------- 能力防呆校验 --------
   function checkAgentCompatibility(agentId, requiredCaps) {
     if (!agentId || agentId === "__auto__") {
       return { ok: true, missing: [], agent: null };
@@ -128,7 +136,7 @@
     return { ok: true, missing: [], agent };
   }
 
-  // -------- 顶部筛选 --------
+  // -------- 顶部筛选与工具箱刷新 --------
   function initFilterPills() {
     $("filterPills").addEventListener("click", (e) => {
       const btn = e.target.closest(".pill");
@@ -139,63 +147,167 @@
       });
       loadAgents();
     });
+
+    $("refreshAgentsBtn").addEventListener("click", async () => {
+      await refreshAgentsAndSlots();
+      showToast("工具列表已刷新", "info", 1800);
+    });
   }
 
-  // -------- 添加工具弹窗 --------
+  // -------- 全模型一键发现与批量接入中心弹窗 --------
+  function switchAddToolTab(target) {
+    document.querySelectorAll("#addToolModal .tab-btn").forEach((b) => {
+      const active = b.dataset.tab === target;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
+    document.querySelectorAll("#addToolModal .tab-pane").forEach((p) => {
+      p.classList.toggle("active", p.id === `pane-${target}`);
+    });
+    if (target === "local") {
+      runDiscoverLocal();
+    }
+  }
+
   function initAddToolModal() {
-    const open = () => $("addToolModal").classList.remove("hidden");
+    const open = (defaultTab = "cloud") => {
+      $("addToolModal").classList.remove("hidden");
+      switchAddToolTab(defaultTab);
+    };
     const close = () => $("addToolModal").classList.add("hidden");
 
-    $("openAddToolBtn").addEventListener("click", open);
-    $("emptyAddToolBtn").addEventListener("click", open);
+    $("openAddToolBtn").addEventListener("click", () => open("cloud"));
+    $("emptyAddToolBtn").addEventListener("click", () => open("local"));
     $("closeAddToolBtn").addEventListener("click", close);
     $("addToolModal").addEventListener("click", (e) => {
       if (e.target === $("addToolModal")) close();
     });
 
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
+    document.querySelectorAll("#addToolModal .tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => switchAddToolTab(btn.dataset.tab));
+    });
+  }
+
+  // -------- 标签页 1：20+ 品牌卡片墙 + 自动拉取批量勾选 --------
+  async function loadPresets() {
+    const data = await apiFetch("/api/system/presets");
+    state.presets = data.presets || [];
+    state.categories = data.categories || [
+      { id: "global", label: "海外主流" },
+      { id: "china", label: "国内主流" },
+      { id: "aggregator", label: "聚合网关" },
+      { id: "local", label: "本机引擎" },
+    ];
+    renderCategoryBar();
+    renderVendorWall();
+    if (state.presets.length > 0) {
+      const firstInCat = state.presets.find((p) => p.category === state.activeCategory) || state.presets[0];
+      applyPreset(firstInCat.id);
+    }
+  }
+
+  function renderCategoryBar() {
+    const bar = $("presetCategoryBar");
+    bar.innerHTML = state.categories
+      .map(
+        (cat) =>
+          `<button type="button" class="cat-pill ${cat.id === state.activeCategory ? "active" : ""}" data-cat="${escHtml(cat.id)}">${escHtml(cat.label)}</button>`
+      )
+      .join("");
+    bar.querySelectorAll(".cat-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const target = btn.dataset.tab;
-        document.querySelectorAll(".tab-btn").forEach((b) => {
-          const active = b === btn;
-          b.classList.toggle("active", active);
-          b.setAttribute("aria-selected", String(active));
-        });
-        document.querySelectorAll(".tab-pane").forEach((p) => {
-          p.classList.toggle("active", p.id === `pane-${target}`);
-        });
+        state.activeCategory = btn.dataset.cat;
+        renderCategoryBar();
+        renderVendorWall();
+        const first = state.presets.find((p) => p.category === state.activeCategory);
+        if (first) applyPreset(first.id);
       });
     });
   }
 
-  async function loadPresets() {
-    const data = await apiFetch("/api/system/presets");
-    state.presets = data.presets || [];
-    const sel = $("vendorPresetSelect");
-    sel.innerHTML = state.presets
-      .map((p) => `<option value="${escHtml(p.id)}">${escHtml(p.name)}</option>`)
+  function renderVendorWall() {
+    const grid = $("vendorCardGrid");
+    const list = state.presets.filter((p) => (p.category || "global") === state.activeCategory);
+    grid.innerHTML = list
+      .map(
+        (p) => `
+        <button type="button" class="vendor-card ${p.id === state.activePresetId ? "active" : ""}" data-preset-id="${escHtml(p.id)}">
+          <span class="vendor-badge">${escHtml(p.badge || p.name.slice(0, 2))}</span>
+          <span class="vendor-card-name">${escHtml(p.name)}</span>
+        </button>`
+      )
       .join("");
-    if (state.presets.length > 0) {
-      applyPreset(state.presets[0].id, true);
-    }
-    sel.addEventListener("change", () => applyPreset(sel.value, false));
+
+    grid.querySelectorAll(".vendor-card").forEach((card) => {
+      card.addEventListener("click", () => applyPreset(card.dataset.presetId));
+    });
   }
 
-  function applyPreset(presetId, isInit) {
+  function applyPreset(presetId) {
     const preset = state.presets.find((p) => p.id === presetId);
     if (!preset) return;
-    $("vendorGuideBanner").innerHTML = `<strong>获取方式：</strong>${escHtml(preset.key_guide)}`;
+    state.activePresetId = preset.id;
+    renderVendorWall();
+
+    const isGemini = preset.id === "google_gemini";
+    const jumpHtml = isGemini
+      ? ` <button type="button" class="btn btn-soft btn-xs" id="jumpToLocalCliBtn" style="margin-left:6px">切到免密钥 Gemini CLI →</button>`
+      : "";
+    $("vendorGuideBanner").innerHTML = `<strong>申请密钥指路：</strong>${escHtml(preset.key_guide)}${jumpHtml}`;
+    const jumpBtn = $("jumpToLocalCliBtn");
+    if (jumpBtn) {
+      jumpBtn.addEventListener("click", () => switchAddToolTab("local"));
+    }
+
     $("offBaseUrl").value = preset.base_url || "";
     $("offModel").value = preset.model_name || "";
+    $("offName").value = preset.display_name_default || preset.name || "";
+
     const needKey = preset.requires_api_key !== false;
     $("offApiKey").required = needKey;
+    $("apiKeyReqTag").textContent = needKey ? "必填" : "可留空";
+    $("apiKeyReqTag").className = `field-tag ${needKey ? "tag-req" : "tag-opt"}`;
     $("offApiKey").placeholder = needKey
-      ? "粘贴你的 API Key"
-      : "本机免密模型，可留空";
-    if (!isInit || !$("offName").value.trim()) {
-      $("offName").value = preset.display_name_default || "";
-    }
+      ? "粘贴该平台的 API Key，然后点右侧「自动获取模型列表」"
+      : "本机免费引擎无需密钥，可直接点右侧「自动获取模型列表」";
+
     renderCapCheckboxes("offCaps", preset.default_capabilities || ["text"]);
+    // 切换品牌时折叠旧拉取结果
+    state.fetchedModels = [];
+    state.selectedModels.clear();
+    $("fetchedModelsPanel").classList.add("hidden");
+  }
+
+  function renderFetchedModelsList() {
+    const kw = ($("modelSearchInput").value || "").trim().toLowerCase();
+    const filtered = kw
+      ? state.fetchedModels.filter((m) => m.toLowerCase().includes(kw))
+      : state.fetchedModels;
+
+    $("selectedModelsCount").textContent = `已选 ${state.selectedModels.size} / 共 ${state.fetchedModels.length} 个`;
+    const listEl = $("fetchedModelsList");
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="scan-empty" style="grid-column:1/-1">没有匹配「${escHtml(kw)}」的模型</div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered
+      .map(
+        (mid) => `
+        <label class="model-check-item" title="${escHtml(mid)}">
+          <input type="checkbox" value="${escHtml(mid)}" ${state.selectedModels.has(mid) ? "checked" : ""} />
+          <span>${escHtml(mid)}</span>
+        </label>`
+      )
+      .join("");
+
+    listEl.querySelectorAll('input[type="checkbox"]').forEach((chk) => {
+      chk.addEventListener("change", () => {
+        if (chk.checked) state.selectedModels.add(chk.value);
+        else state.selectedModels.delete(chk.value);
+        $("selectedModelsCount").textContent = `已选 ${state.selectedModels.size} / 共 ${state.fetchedModels.length} 个`;
+      });
+    });
   }
 
   function initOfficialForm() {
@@ -206,6 +318,123 @@
       $("toggleApiKeyBtn").textContent = isPwd ? "隐藏" : "显示";
     });
 
+    // 自动拉取云端账号可用模型列表
+    $("fetchModelsBtn").addEventListener("click", async () => {
+      const baseUrl = $("offBaseUrl").value.trim();
+      const apiKey = $("offApiKey").value.trim();
+      if (!baseUrl) {
+        showToast("请先选择品牌卡片或填写接口地址（Base URL）", "error");
+        $("offBaseUrl").focus();
+        return;
+      }
+      const btn = $("fetchModelsBtn");
+      btn.disabled = true;
+      btn.textContent = "拉取中...";
+      try {
+        const res = await apiFetch("/api/agents/fetch-models", {
+          method: "POST",
+          body: JSON.stringify({ base_url: baseUrl, api_key: apiKey || null, timeout_sec: 15 }),
+        });
+        if (!res.ok) {
+          showToast(res.message || "模型列表拉取失败", "error", 5200);
+          return;
+        }
+        state.fetchedModels = res.models || [];
+        state.selectedModels.clear();
+        const defaultModel = $("offModel").value.trim();
+        if (defaultModel && state.fetchedModels.includes(defaultModel)) {
+          state.selectedModels.add(defaultModel);
+        }
+        $("modelSearchInput").value = "";
+        $("fetchedModelsPanel").classList.remove("hidden");
+        renderFetchedModelsList();
+        showToast(res.message || `已拉取 ${state.fetchedModels.length} 个可用模型`, "success", 3600);
+      } catch (err) {
+        showToast(err.message, "error", 5000);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "自动获取模型列表";
+      }
+    });
+
+    $("modelSearchInput").addEventListener("input", renderFetchedModelsList);
+
+    $("selectAllModelsBtn").addEventListener("click", () => {
+      const kw = ($("modelSearchInput").value || "").trim().toLowerCase();
+      const visible = kw
+        ? state.fetchedModels.filter((m) => m.toLowerCase().includes(kw))
+        : state.fetchedModels;
+      visible.forEach((m) => state.selectedModels.add(m));
+      renderFetchedModelsList();
+    });
+
+    $("clearModelsBtn").addEventListener("click", () => {
+      state.selectedModels.clear();
+      renderFetchedModelsList();
+    });
+
+    // 一键批量接入所选模型并自动测通
+    $("batchImportBtn").addEventListener("click", async () => {
+      const chosen = Array.from(state.selectedModels);
+      if (!chosen.length) {
+        showToast("请至少勾选 1 个模型再点击批量接入", "error");
+        return;
+      }
+      const baseUrl = $("offBaseUrl").value.trim();
+      const apiKey = $("offApiKey").value.trim();
+      const timeoutSec = Number($("offTimeout").value) || 60;
+      const caps = getSelectedCaps("offCaps");
+      const preset = state.presets.find((p) => p.id === state.activePresetId);
+      const brandPrefix = preset ? preset.name.split("（")[0].split(" ")[0] : "云端模型";
+
+      const btn = $("batchImportBtn");
+      btn.disabled = true;
+      btn.textContent = `批量接入中 (0/${chosen.length})...`;
+      let okCount = 0;
+      let passTestCount = 0;
+
+      try {
+        for (let i = 0; i < chosen.length; i++) {
+          const modelId = chosen[i];
+          btn.textContent = `正在接入并测通 (${i + 1}/${chosen.length})...`;
+          try {
+            const created = await apiFetch("/api/agents", {
+              method: "POST",
+              body: JSON.stringify({
+                display_name: `${brandPrefix} · ${modelId}`,
+                adapter_type: "official_api",
+                endpoint_config: {
+                  base_url: baseUrl,
+                  model_name: modelId,
+                  timeout_sec: timeoutSec,
+                  vendor_preset: state.activePresetId || null,
+                },
+                api_key: apiKey || null,
+                capabilities: caps,
+              }),
+            });
+            okCount += 1;
+            const tRes = await apiFetch(`/api/agents/${encodeURIComponent(created.agent_id)}/test`, {
+              method: "POST",
+            });
+            if (tRes && tRes.ok) passTestCount += 1;
+          } catch {
+            // 单个失败不中断其余模型批量接入
+          }
+        }
+        $("offApiKey").value = "";
+        state.selectedModels.clear();
+        $("fetchedModelsPanel").classList.add("hidden");
+        $("addToolModal").classList.add("hidden");
+        showToast(`批量接入完成：共添加 ${okCount} 个模型，其中 ${passTestCount} 个已测通亮绿灯`, "success", 4600);
+        await refreshAgentsAndSlots();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "一键批量接入";
+      }
+    });
+
+    // 单模型保存
     $("officialForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const btn = $("offSubmitBtn");
@@ -219,9 +448,9 @@
             base_url: $("offBaseUrl").value.trim(),
             model_name: $("offModel").value.trim(),
             timeout_sec: Number($("offTimeout").value) || 60,
-            vendor_preset: $("vendorPresetSelect").value || null,
+            vendor_preset: state.activePresetId || null,
           },
-          api_key: $("offApiKey").value.trim(),
+          api_key: $("offApiKey").value.trim() || null,
           capabilities: getSelectedCaps("offCaps"),
         };
         const created = await apiFetch("/api/agents", {
@@ -236,109 +465,128 @@
         showToast(err.message, "error");
       } finally {
         btn.disabled = false;
-        btn.textContent = "保存工具";
+        btn.textContent = "保存当前单个模型";
       }
     });
   }
 
-  function openQuickAttach({ name, baseUrl, caps }) {
-    $("quickAttachBox").classList.remove("hidden");
-    $("qaTitle").textContent = baseUrl ? `接入 ${baseUrl}` : "手动接入本机服务";
-    $("locName").value = name || "";
-    $("locBaseUrl").value = baseUrl || "http://127.0.0.1:";
-    renderCapCheckboxes("locCaps", caps || ["text"]);
-    $("locName").focus();
-  }
+  // -------- 标签页 2：本机与专属工具（一键扫描三组展示 + 一键接入） --------
+  function renderDiscoverGroup(containerId, countId, items, emptyText) {
+    $(countId).textContent = `${items.length} 项`;
+    const box = $(containerId);
+    if (!items.length) {
+      box.innerHTML = `<div class="scan-empty">${escHtml(emptyText)}</div>`;
+      return;
+    }
 
-  function initLocalTab() {
-    $("qaCancelBtn").addEventListener("click", () => $("quickAttachBox").classList.add("hidden"));
-    $("manualLocalBtn").addEventListener("click", () => {
-      openQuickAttach({ name: "", baseUrl: "http://127.0.0.1:", caps: ["text"] });
-    });
-
-    $("scanLocalBtn").addEventListener("click", async () => {
-      const btn = $("scanLocalBtn");
-      const box = $("scanResults");
-      btn.disabled = true;
-      btn.textContent = "扫描中...";
-      box.innerHTML = `<div class="scan-empty">正在检测本机常用端口...</div>`;
-      try {
-        const res = await apiFetch("/api/system/scan-ports");
-        const services = res.services || [];
-        if (!services.length) {
-          box.innerHTML = `<div class="scan-empty">暂未发现运行中的本机服务（已检测：${(res.scanned_ports || []).join("、")}）。</div>`;
-          return;
-        }
-        box.innerHTML = services
-          .map(
-            (s, idx) => `
-          <div class="scan-card">
-            <div class="scan-card-top">
-              <span class="port-badge">:${escHtml(s.port)}</span>
-              <span class="hint-text">${s.already_registered ? "已添加" : `${s.latency_ms}ms`}</span>
-            </div>
-            <strong style="font-size:13px">${escHtml(s.guessed_name || s.service_name || "本机服务")}</strong>
-            <div class="hint-text" style="word-break:break-all">${escHtml(s.base_url)}</div>
-            <button type="button" class="btn btn-primary btn-xs" data-attach-idx="${idx}" ${s.already_registered ? "disabled" : ""}>
-              ${s.already_registered ? "已在列表" : "添加"}
-            </button>
-          </div>`
-          )
+    box.innerHTML = items
+      .map((item, idx) => {
+        const cfg = item.endpoint_config || {};
+        const addr = cfg.command_path || cfg.base_url || "";
+        const capsHtml = (item.capabilities || [])
+          .map((c) => `<span class="cap-tag">${escHtml(CAP_LABEL_MAP[c] || c)}</span>`)
           .join("");
-        box.querySelectorAll("[data-attach-idx]").forEach((attachBtn) => {
-          attachBtn.addEventListener("click", () => {
-            const svc = services[Number(attachBtn.dataset.attachIdx)];
-            if (svc) {
-              openQuickAttach({
-                name: svc.guessed_name || svc.service_name || "",
-                baseUrl: svc.base_url,
-                caps: svc.default_capabilities || ["text"],
-              });
-            }
-          });
-        });
-      } catch (err) {
-        showToast(err.message, "error");
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "扫描本机服务";
-      }
-    });
+        return `
+        <div class="discover-item">
+          <div class="discover-item-left">
+            <span class="discover-badge">${escHtml(item.badge || "AI")}</span>
+            <div class="discover-info">
+              <div class="discover-name">${escHtml(item.display_name)}</div>
+              <div class="discover-desc">${escHtml(item.description || "")}</div>
+              <div class="discover-path" title="${escHtml(addr)}">${escHtml(addr)}</div>
+              <div class="agent-mini-caps" style="margin-top:5px">${capsHtml}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="btn ${item.already_registered ? "btn-soft" : "btn-primary"} btn-sm"
+            data-group="${escHtml(containerId)}"
+            data-idx="${idx}"
+            ${item.already_registered ? "disabled" : ""}
+          >
+            ${item.already_registered ? "已接入" : "一键接入"}
+          </button>
+        </div>`;
+      })
+      .join("");
 
-    $("localForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const btn = $("locSubmitBtn");
-      btn.disabled = true;
-      btn.textContent = "保存中...";
-      try {
-        const payload = {
-          display_name: $("locName").value.trim(),
-          adapter_type: "local_http",
-          endpoint_config: {
-            base_url: $("locBaseUrl").value.trim(),
-            timeout_sec: Number($("locTimeout").value) || 30,
-          },
-          capabilities: getSelectedCaps("locCaps"),
-        };
-        const created = await apiFetch("/api/agents", {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-        $("quickAttachBox").classList.add("hidden");
-        $("addToolModal").classList.add("hidden");
-        showToast(`已添加本机服务「${created.display_name}」`, "success");
-        await refreshAgentsAndSlots();
-      } catch (err) {
-        showToast(err.message, "error");
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "保存工具";
-      }
+    box.querySelectorAll("button[data-idx]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const item = items[Number(btn.dataset.idx)];
+        if (!item) return;
+        btn.disabled = true;
+        btn.textContent = "接入中...";
+        try {
+          const created = await apiFetch("/api/agents", {
+            method: "POST",
+            body: JSON.stringify({
+              display_name: item.display_name,
+              adapter_type: item.adapter_type,
+              endpoint_config: item.endpoint_config,
+              capabilities: item.capabilities || ["text"],
+            }),
+          });
+          // 自动测通
+          const tRes = await apiFetch(`/api/agents/${encodeURIComponent(created.agent_id)}/test`, {
+            method: "POST",
+          }).catch(() => null);
+          item.already_registered = true;
+          btn.className = "btn btn-soft btn-sm";
+          btn.textContent = "已接入";
+          const note = tRes && tRes.ok ? `（已测通 ${tRes.latency_ms}ms）` : "";
+          showToast(`已一键接入「${created.display_name}」${note}`, "success", 3600);
+          await refreshAgentsAndSlots();
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = "一键接入";
+          showToast(err.message, "error", 4800);
+        }
+      });
     });
   }
 
-  function initCliTab() {
-    renderCapCheckboxes("cliCaps", ["desktop"]);
+  async function runDiscoverLocal() {
+    const btn = $("rescanLocalBtn");
+    btn.disabled = true;
+    btn.textContent = "扫描中...";
+    try {
+      const data = await apiFetch("/api/agents/discover-local");
+      state.discovered = {
+        dedicated_tools: data.dedicated_tools || [],
+        official_clis: data.official_clis || [],
+        local_models: data.local_models || [],
+      };
+      renderDiscoverGroup(
+        "discoverDedicatedList",
+        "countDedicated",
+        state.discovered.dedicated_tools,
+        "未扫描到 dsh / WorkBuddy 文件或 8787 / 8790 监听端口，可在下方手动接入"
+      );
+      renderDiscoverGroup(
+        "discoverCliList",
+        "countCli",
+        state.discovered.official_clis,
+        "未在系统 PATH 或 npm 全局目录中检测到 agy / gemini / claude / codex"
+      );
+      renderDiscoverGroup(
+        "discoverModelList",
+        "countLocalModel",
+        state.discovered.local_models,
+        "未检测到正在运行的 Ollama (11434) 或 LM Studio (1234) 本地模型服务"
+      );
+    } catch (err) {
+      showToast(`扫描本机工具失败：${err.message}`, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "重新扫描本机工具";
+    }
+  }
+
+  function initLocalDiscoverAndManual() {
+    $("rescanLocalBtn").addEventListener("click", runDiscoverLocal);
+
+    renderCapCheckboxes("cliCaps", ["text", "coding", "desktop"]);
+    renderCapCheckboxes("locCaps", ["text", "routing", "reporting"]);
 
     $("pickFileBtn").addEventListener("click", async () => {
       const btn = $("pickFileBtn");
@@ -359,7 +607,7 @@
         showToast(err.message, "error");
       } finally {
         btn.disabled = false;
-        btn.textContent = "选择文件...";
+        btn.textContent = "浏览文件";
       }
     });
 
@@ -369,31 +617,61 @@
       btn.disabled = true;
       btn.textContent = "保存中...";
       try {
-        const payload = {
-          display_name: $("cliName").value.trim(),
-          adapter_type: "cli_mcp",
-          endpoint_config: {
-            command_path: $("cliPath").value.trim(),
-            args: $("cliArgs").value.trim(),
-            timeout_sec: Number($("cliTimeout").value) || 60,
-          },
-          capabilities: getSelectedCaps("cliCaps"),
-        };
         const created = await apiFetch("/api/agents", {
           method: "POST",
-          body: JSON.stringify(payload),
+          body: JSON.stringify({
+            display_name: $("cliName").value.trim(),
+            adapter_type: "cli_mcp",
+            endpoint_config: {
+              command_path: $("cliPath").value.trim(),
+              args: $("cliArgs").value.trim(),
+              timeout_sec: Number($("cliTimeout").value) || 120,
+            },
+            capabilities: getSelectedCaps("cliCaps"),
+          }),
         });
         $("cliPath").value = "";
         $("cliName").value = "";
         $("cliArgs").value = "";
-        $("addToolModal").classList.add("hidden");
         showToast(`已添加本地程序「${created.display_name}」`, "success");
         await refreshAgentsAndSlots();
+        await runDiscoverLocal();
       } catch (err) {
         showToast(err.message, "error");
       } finally {
         btn.disabled = false;
-        btn.textContent = "保存工具";
+        btn.textContent = "添加本地程序";
+      }
+    });
+
+    $("localForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("locSubmitBtn");
+      btn.disabled = true;
+      btn.textContent = "保存中...";
+      try {
+        const created = await apiFetch("/api/agents", {
+          method: "POST",
+          body: JSON.stringify({
+            display_name: $("locName").value.trim(),
+            adapter_type: "local_http",
+            endpoint_config: {
+              base_url: $("locBaseUrl").value.trim(),
+              timeout_sec: Number($("locTimeout").value) || 60,
+            },
+            capabilities: getSelectedCaps("locCaps"),
+          }),
+        });
+        $("locBaseUrl").value = "";
+        $("locName").value = "";
+        showToast(`已添加本机服务「${created.display_name}」`, "success");
+        await refreshAgentsAndSlots();
+        await runDiscoverLocal();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "添加本机端口";
       }
     });
   }
@@ -1194,8 +1472,7 @@
     initFilterPills();
     initAddToolModal();
     initOfficialForm();
-    initLocalTab();
-    initCliTab();
+    initLocalDiscoverAndManual();
     initAutoMatchDrag();
     initConfirmModal();
     initWorkbench();

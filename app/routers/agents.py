@@ -8,14 +8,17 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.adapters import build_adapter, validate_local_http_url
-from app.config import CAPABILITY_LABELS, VENDOR_PRESETS
+from app.config import CAPABILITY_LABELS, PRESET_CATEGORIES, VENDOR_PRESETS
 from app.database import Database
+from app.scanner import discover_local_tools, fetch_cloud_models
 from app.schemas import (
     AgentCreateRequest,
     AgentListResponse,
     AgentResponse,
     AgentStatusPatchRequest,
     AgentUpdateRequest,
+    FetchModelsRequest,
+    FetchModelsResponse,
     TestResultResponse,
 )
 from app.security import SecurityManager, verify_local_token
@@ -74,9 +77,29 @@ def _validate_adapter_payload(
 @router.get("/presets")
 async def list_vendor_presets() -> dict[str, Any]:
     return {
+        "categories": PRESET_CATEGORIES,
         "presets": VENDOR_PRESETS,
         "capability_labels": CAPABILITY_LABELS,
     }
+
+
+@router.get("/discover-local")
+async def discover_local(request: Request) -> dict[str, Any]:
+    """一键发现本机专属工具（dsh / WorkBuddy）、免密钥官方 CLI 与本地 Ollama / LM Studio 模型。"""
+    db = _get_db(request)
+    existing = db.list_agents()
+    return await discover_local_tools(existing_agents=existing)
+
+
+@router.post("/fetch-models", response_model=FetchModelsResponse)
+async def fetch_models(payload: FetchModelsRequest) -> FetchModelsResponse:
+    """根据用户填写的接口地址与 API Key 自动拉取该账号可用的全部模型列表。"""
+    result = await fetch_cloud_models(
+        payload.base_url,
+        api_key=payload.api_key,
+        timeout_sec=float(payload.timeout_sec),
+    )
+    return FetchModelsResponse(**result)
 
 
 @router.get("", response_model=AgentListResponse)

@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
-from app.config import CAPABILITY_LABELS, HOST, PORT, VENDOR_PRESETS
+from app.config import CAPABILITY_LABELS, HOST, PORT, PRESET_CATEGORIES, VENDOR_PRESETS
 from app.scanner import scan_local_services
 from app.schemas import PickFileResponse, ScanResponse
 from app.security import verify_local_token
@@ -64,6 +64,7 @@ async def get_system_info(request: Request) -> dict[str, Any]:
 @router.get("/presets")
 async def get_presets() -> dict[str, Any]:
     return {
+        "categories": PRESET_CATEGORIES,
         "presets": VENDOR_PRESETS,
         "capability_labels": CAPABILITY_LABELS,
     }
