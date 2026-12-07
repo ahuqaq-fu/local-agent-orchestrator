@@ -1,0 +1,267 @@
+"""本地合法程序（.exe/.bat/.py）、Antigravity CLI 与标准 MCP 命令行适配器（严格禁用 shell=True）。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+
+from app.adapters.base import BaseAdapter, ExecuteResult, TestResult, clean_output
+from app.error_translator import translate_exception
+
+
+def _extract_cli_text(raw_stdout: str) -> str:
+    """兼容纯文本输出与 CLI JSON 封装输出（如 Antigravity / Gemini / Claude CLI）。"""
+    cleaned = clean_output(raw_stdout, max_len=None)
+    if not cleaned:
+        return ""
+    # 若 CLI 返回顶层 JSON 包装（含 response/result/text），提取内部正文，否则原样返回
+    if cleaned.startswith("{") and cleaned.endswith("}"):
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                # 若本身已是电子面单 JSON（含 task_id + deliverable），保持原样供上层解析
+                if "deliverable" in obj and ("summary" in obj or "next_action" in obj):
+                    return cleaned
+                for key in ("response", "result", "text", "output"):
+                    if isinstance(obj.get(key), str) and obj[key].strip():
+                        return clean_output(obj[key], max_len=None)
+        except json.JSONDecodeError:
+            pass
+    return cleaned
+
+
+def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """跨平台强杀子进程及其衍生进程树（Windows 使用 taskkill /T /F）。"""
+    pid = getattr(proc, "pid", None)
+    if pid and sys.platform == "win32":
+        import subprocess
+
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
+class CliMcpAdapter(BaseAdapter):
+    adapter_type = "cli_mcp"
+
+    def _resolve_command_path(self) -> Path:
+        raw = str(self.endpoint_config.get("command_path") or "").strip().strip('"').strip("'")
+        if not raw:
+            raise FileNotFoundError("未填写本地程序路径")
+        candidate = Path(raw)
+        if candidate.exists():
+            return candidate.resolve()
+        found = shutil.which(raw)
+        if found:
+            return Path(found).resolve()
+        raise FileNotFoundError(f"找不到指定的本地程序文件: {raw}")
+
+    def _build_exec_argv(self, resolved_path: Path, args: list[str]) -> list[str]:
+        suffix = resolved_path.suffix.lower()
+        if suffix == ".py":
+            return [sys.executable, str(resolved_path), *args]
+        if suffix in (".bat", ".cmd"):
+            # 通过 cmd.exe /d /c 参数数组启动（绝不使用 shell=True）
+            cmd_exe = shutil.which("cmd.exe") or "cmd.exe"
+            return [cmd_exe, "/d", "/c", str(resolved_path), *args]
+        return [str(resolved_path), *args]
+
+    async def _run_exec(
+        self,
+        argv: list[str],
+        timeout_sec: float,
+        *,
+        stdin_text: str | None = None,
+        max_out_len: int | None = 260,
+    ) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(input=stdin_bytes),
+                timeout=timeout_sec,
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            _kill_process_tree(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            raise asyncio.TimeoutError()
+        except asyncio.CancelledError:
+            _kill_process_tree(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            raise
+        return (
+            int(proc.returncode or 0),
+            clean_output(stdout_b, max_out_len),
+            clean_output(stderr_b, max_out_len),
+        )
+
+    async def test_connection(self) -> TestResult:
+        started = time.perf_counter()
+        try:
+            resolved = self._resolve_command_path()
+            if resolved.is_dir():
+                return TestResult(
+                    ok=False,
+                    latency_ms=1,
+                    message="选择的路径是文件夹而非可执行程序，请重新选择有效的程序或脚本文件",
+                )
+
+            raw_args = self.endpoint_config.get("args") or []
+            # 过滤掉执行期占位符，避免探测时把 {prompt} 当字面参数传给 --version
+            args = [str(a) for a in raw_args if str(a).strip() and "{prompt}" not in str(a) and "{system_prompt}" not in str(a)]
+            suffix = resolved.suffix.lower()
+
+            if suffix == ".py":
+                code, out, err = await self._run_exec(
+                    [sys.executable, "-m", "py_compile", str(resolved)],
+                    min(self.timeout_sec, 15.0),
+                )
+                if code != 0:
+                    latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+                    return TestResult(
+                        ok=False,
+                        latency_ms=latency_ms,
+                        message="Python 脚本存在语法错误，请检查脚本文件后再接入",
+                        raw_preview=err or out,
+                    )
+
+            if args:
+                argv = self._build_exec_argv(resolved, args)
+                code, out, err = await self._run_exec(argv, min(self.timeout_sec, 20.0))
+                latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+                preview = out or err
+                if code == 0:
+                    return TestResult(
+                        ok=True,
+                        latency_ms=latency_ms,
+                        message=f"本地程序探测通过（耗时 {latency_ms}ms）",
+                        raw_preview=preview or resolved.name,
+                    )
+                return TestResult(
+                    ok=False,
+                    latency_ms=latency_ms,
+                    message=f"本地程序执行返回非零退出码（{code}），请检查启动参数是否正确",
+                    raw_preview=preview,
+                )
+
+            latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+            kind_note = "Python 脚本语法校验通过" if suffix == ".py" else "可执行文件路径有效"
+            return TestResult(
+                ok=True,
+                latency_ms=latency_ms,
+                message=f"{kind_note}（{resolved.name}，耗时 {latency_ms}ms）",
+                raw_preview=str(resolved),
+            )
+        except Exception as exc:
+            latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+            return TestResult(
+                ok=False,
+                latency_ms=latency_ms,
+                message=translate_exception(exc),
+            )
+
+    async def execute(self, system_prompt: str, user_prompt: str) -> ExecuteResult:
+        """支持通过参数占位符（{prompt}/{system_prompt}）或标准输入（stdin）安全传递提示词。"""
+        started = time.perf_counter()
+        try:
+            resolved = self._resolve_command_path()
+            combined_prompt = (
+                f"{system_prompt.strip()}\n\n{user_prompt.strip()}"
+                if system_prompt.strip()
+                else user_prompt.strip()
+            )
+            raw_args = [str(a) for a in (self.endpoint_config.get("args") or []) if str(a).strip()]
+            input_mode = str(self.endpoint_config.get("input_mode") or "auto").strip().lower()
+
+            has_placeholder = any(("{prompt}" in a or "{system_prompt}" in a) for a in raw_args)
+            exec_args: list[str] = []
+            stdin_payload: str | None = None
+
+            if has_placeholder:
+                for a in raw_args:
+                    replaced = a.replace("{system_prompt}", system_prompt).replace("{prompt}", combined_prompt)
+                    exec_args.append(replaced)
+            elif input_mode == "arg":
+                exec_args = [*raw_args, combined_prompt]
+            else:
+                # 默认 stdin 模式（兼容 Antigravity CLI / Gemini CLI / 本地 Python 脚本，不受命令行长度限制）
+                exec_args = list(raw_args)
+                stdin_payload = combined_prompt
+
+            argv = self._build_exec_argv(resolved, exec_args)
+            code, out, err = await self._run_exec(
+                argv,
+                self.timeout_sec,
+                stdin_text=stdin_payload,
+                max_out_len=None,
+            )
+            latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+
+            if code != 0 and not out.strip():
+                err_lower = err.lower()
+                is_rl = ("429" in err_lower) or ("rate limit" in err_lower) or ("quota" in err_lower)
+                return ExecuteResult(
+                    ok=False,
+                    output="",
+                    latency_ms=latency_ms,
+                    error_message=err[:300] or f"本地 CLI 退出码非零 ({code})",
+                    retryable=True,
+                    is_rate_limit=is_rl,
+                    is_plain_text_tool=True,
+                )
+
+            cleaned = _extract_cli_text(out or err)
+            return ExecuteResult(
+                ok=True,
+                output=cleaned,
+                latency_ms=latency_ms,
+                is_plain_text_tool=True,
+            )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+            return ExecuteResult(
+                ok=False,
+                output="",
+                latency_ms=latency_ms,
+                error_message=translate_exception(exc),
+                retryable=True,
+                is_timeout=True,
+                is_plain_text_tool=True,
+            )
+        except Exception as exc:
+            latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+            return ExecuteResult(
+                ok=False,
+                output="",
+                latency_ms=latency_ms,
+                error_message=translate_exception(exc),
+                retryable=True,
+                is_plain_text_tool=True,
+            )

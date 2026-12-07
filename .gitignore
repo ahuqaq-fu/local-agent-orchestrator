@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# 本地运行数据、数据库与安全令牌（严禁上传）
+data/
+*.db
+*.db-wal
+*.db-shm
+.dsh_security.json
+ntfy_config.json
+engine.log
+.env
+.env.*
+
+# 打包与构建产物
+dist/
+build/pyinstaller_work/
+build/*.spec
+
+# 系统与编辑器缓存
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

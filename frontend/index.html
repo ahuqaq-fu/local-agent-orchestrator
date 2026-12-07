@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="dsh-token" content="__DSH_TOKEN__" />
+  <title>流水线协同 · 积木工作台</title>
+  <link rel="icon" type="image/x-icon" href="/static/favicon.ico" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="bento-shell">
+    <!-- 顶部状态栏 -->
+    <header class="bento-topbar">
+      <div class="topbar-brand">
+        <img src="/static/app_icon.png" alt="流水线协同" class="brand-squircle" width="38" height="38" />
+        <div class="brand-meta">
+          <div class="brand-title-row">
+            <h1 class="brand-title">流水线协同</h1>
+            <span class="brand-tag">本地版</span>
+          </div>
+          <div class="engine-pill">
+            <span class="pulse-dot"></span>
+            <span>本地已就绪 · 127.0.0.1:12450</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="filter-pills" id="filterPills" role="group" aria-label="按能力筛选工具">
+          <button type="button" class="pill active" data-cap="all">全部</button>
+          <button type="button" class="pill" data-cap="text">写作</button>
+          <button type="button" class="pill" data-cap="code">代码</button>
+          <button type="button" class="pill" data-cap="vision">看图</button>
+          <button type="button" class="pill" data-cap="desktop">桌面</button>
+        </div>
+        <div class="stats-chip" id="headerStats">已添加 0 个 · 可用 0 个</div>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn-remote-pill" id="openMobileRemoteBtn">
+          <span class="remote-dot"></span>
+          <span>手机扫码遥控</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 四区工作台网格 -->
+    <main class="bento-grid">
+      <!-- 左栏：开始新任务 + 我的工具箱 -->
+      <div class="bento-col-left">
+        <!-- Zone 1：开始新任务 -->
+        <section class="bento-card hero-card" aria-label="开始新任务">
+          <div class="hero-glow hero-glow-warm"></div>
+          <div class="hero-glow hero-glow-cool"></div>
+
+          <div class="hero-head">
+            <div>
+              <h2 class="hero-title">开始新任务</h2>
+              <p class="hero-sub">输入需求，按右侧步骤依次处理</p>
+            </div>
+            <span class="hero-status-pill" id="heroStatusPill">待命</span>
+          </div>
+
+          <div class="hero-form">
+            <textarea
+              id="taskPromptInput"
+              class="hero-textarea"
+              rows="4"
+              placeholder="想做什么？比如：帮我规划一份 3 天杭州周末游攻略，并整理成清单"
+            ></textarea>
+
+            <input
+              type="text"
+              id="taskExtraInput"
+              class="hero-input"
+              placeholder="补充要求（可选，如字数、格式、参考资料）"
+            />
+
+            <div class="hero-actions">
+              <button type="button" class="btn-hero-run" id="runTaskBtn">
+                <span class="btn-hero-shine"></span>
+                <span>开始执行</span>
+              </button>
+
+              <button
+                type="button"
+                class="btn-hero-approve hidden"
+                id="approveTaskBtn"
+              >
+                放行下一步
+              </button>
+
+              <button
+                type="button"
+                class="btn-hero-stop hidden"
+                id="forceStopTaskBtn"
+                title="紧急强制停止"
+                aria-label="紧急强制停止"
+              >
+                紧急停止
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Zone 2：我的工具箱 -->
+        <section class="bento-card toolbox-card" aria-label="我的工具箱">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">我的工具箱</h2>
+              <p class="card-sub">把工具拖到右侧步骤中即可指派</p>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="openAddToolBtn">+ 添加工具</button>
+          </div>
+
+          <!-- 置顶可拖拽：自动分配 -->
+          <div
+            class="auto-match-card"
+            draggable="true"
+            data-drag-agent="__auto__"
+            title="拖到右侧步骤中，自动分配合适工具"
+          >
+            <div class="auto-match-left">
+              <span class="auto-match-icon">∞</span>
+              <div>
+                <div class="auto-match-title">自动分配</div>
+                <div class="auto-match-desc">自动挑选空闲工具，遇限流自动切换备用</div>
+              </div>
+            </div>
+            <span class="drag-handle-pill">拖到右侧</span>
+          </div>
+
+          <!-- 已添加工具卡片列表 -->
+          <div id="agentList" class="toolbox-list"></div>
+
+          <div id="agentEmptyState" class="empty-box hidden">
+            <div class="empty-title">还没有添加工具</div>
+            <p class="empty-desc">点击上方「+ 添加工具」，接入常用的云端模型、本机服务或脚本。</p>
+            <button type="button" class="btn btn-primary btn-sm" id="emptyAddToolBtn">添加第一个工具</button>
+          </div>
+        </section>
+      </div>
+
+      <!-- 右栏：执行步骤 + 运行进度与结果 -->
+      <div class="bento-col-right">
+        <!-- Zone 3：执行步骤 -->
+        <section class="bento-card canvas-card" aria-label="执行步骤">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">执行步骤</h2>
+              <p class="card-sub">拖动卡片可调整顺序，把左侧工具拖进对应步骤即可指派</p>
+            </div>
+            <div class="head-actions">
+              <button type="button" class="btn btn-soft btn-sm" id="addSlotBtn">+ 添加步骤</button>
+              <button type="button" class="btn btn-primary btn-sm" id="saveSlotsBtn">保存</button>
+            </div>
+          </div>
+
+          <div class="canvas-stage">
+            <div id="slotsContainer" class="slots-grid"></div>
+
+            <!-- 运行态保护遮罩 -->
+            <div id="canvasLockOverlay" class="canvas-lock-overlay hidden" aria-live="polite">
+              <div class="canvas-lock-badge">
+                <span class="lock-dot"></span>
+                <div>
+                  <div class="lock-title">任务执行中，暂不可修改步骤</div>
+                  <div class="lock-sub">如需调整，请等待完成或点击左侧「紧急停止」</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Zone 4：运行进度与结果 -->
+        <section class="bento-card live-card" aria-label="运行进度与结果">
+          <div class="card-head">
+            <div class="live-head-left">
+              <h2 class="card-title">运行进度与结果</h2>
+              <span class="live-badge" id="liveTaskBadge">暂无运行中的任务</span>
+            </div>
+            <div class="head-actions">
+              <button type="button" class="btn btn-soft btn-sm" id="copyDeliverableBtn">复制结果</button>
+            </div>
+          </div>
+
+          <div class="live-split">
+            <div class="live-pane">
+              <div class="pane-label">步骤记录</div>
+              <div id="liveTaskLogs" class="timeline-list">
+                <div class="timeline-empty">开始任务后，这里会实时显示每一步的进展与耗时。</div>
+              </div>
+            </div>
+
+            <div class="live-pane live-pane-output">
+              <div class="pane-label">最终结果</div>
+              <pre id="liveTaskDeliverable" class="deliverable-box">任务完成后，结果会显示在这里。</pre>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- 弹窗 1：添加工具 -->
+  <div class="modal-backdrop hidden" id="addToolModal" role="dialog" aria-modal="true" aria-labelledby="addToolModalTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="addToolModalTitle">添加工具</h3>
+          <p class="modal-sub">支持官方 API、本机运行的服务以及本地脚本程序。</p>
+        </div>
+        <button type="button" class="btn-icon-close" id="closeAddToolBtn" aria-label="关闭">×</button>
+      </div>
+
+      <div class="tabs-bar" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="official" role="tab" aria-selected="true">云端模型 API</button>
+        <button type="button" class="tab-btn" data-tab="local" role="tab" aria-selected="false">本机服务扫描</button>
+        <button type="button" class="tab-btn" data-tab="cli" role="tab" aria-selected="false">本地软件 / 脚本</button>
+      </div>
+
+      <!-- Tab 1：云端模型 API -->
+      <div class="tab-pane active" id="pane-official">
+        <form id="officialForm" class="form-stack">
+          <div class="form-row">
+            <label for="vendorPresetSelect">选择平台</label>
+            <select id="vendorPresetSelect" class="input"></select>
+          </div>
+
+          <div class="guide-banner" id="vendorGuideBanner">
+            选择常用平台后，会自动填入接口地址和默认模型。
+          </div>
+
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label for="offName">工具名称</label>
+              <input id="offName" class="input" type="text" required placeholder="例如：DeepSeek 写作" />
+            </div>
+            <div class="form-row">
+              <label for="offModel">模型名称</label>
+              <input id="offModel" class="input" type="text" required placeholder="例如：deepseek-chat" />
+            </div>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label for="offBaseUrl">接口地址</label>
+              <input id="offBaseUrl" class="input" type="url" required placeholder="https://api.deepseek.com/v1" />
+            </div>
+            <div class="form-row">
+              <label for="offTimeout">超时时间（秒）</label>
+              <input id="offTimeout" class="input" type="number" min="5" max="300" value="60" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label for="offApiKey">API 密钥</label>
+            <div class="input-group">
+              <input id="offApiKey" class="input" type="password" autocomplete="off" placeholder="粘贴你的 API Key" />
+              <button type="button" class="btn btn-soft btn-sm" id="toggleApiKeyBtn">显示</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label>能力标签</label>
+            <div class="cap-checks" id="offCaps"></div>
+          </div>
+
+          <div class="form-footer">
+            <span class="hint-text">密钥加密保存在你的电脑本地，不会上传第三方</span>
+            <button type="submit" class="btn btn-primary" id="offSubmitBtn">保存工具</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Tab 2：本机服务扫描 -->
+      <div class="tab-pane" id="pane-local">
+        <div class="local-toolbar">
+          <p class="hint-text">自动检测本机常用端口（Ollama、ComfyUI、LM Studio 等）。</p>
+          <div class="head-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="scanLocalBtn">扫描本机服务</button>
+            <button type="button" class="btn btn-soft btn-sm" id="manualLocalBtn">手动填写</button>
+          </div>
+        </div>
+
+        <div id="scanResults" class="scan-results">
+          <div class="scan-empty">点击「扫描本机服务」查找电脑上正在运行的本地 AI 服务。</div>
+        </div>
+
+        <form id="localForm" class="quick-attach-box hidden">
+          <div class="qa-head">
+            <strong id="qaTitle">接入本机服务</strong>
+            <button type="button" class="btn btn-soft btn-sm" id="qaCancelBtn">收起</button>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label for="locName">工具名称</label>
+              <input id="locName" class="input" type="text" required placeholder="例如：本机 Ollama" />
+            </div>
+            <div class="form-row">
+              <label for="locBaseUrl">本机地址</label>
+              <input id="locBaseUrl" class="input" type="url" required placeholder="http://127.0.0.1:11434" />
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label for="locTimeout">超时时间（秒）</label>
+              <input id="locTimeout" class="input" type="number" min="5" max="300" value="30" />
+            </div>
+            <div class="form-row">
+              <label>能力标签</label>
+              <div class="cap-checks" id="locCaps"></div>
+            </div>
+          </div>
+          <div class="form-footer">
+            <span class="hint-text">仅支持访问本机 127.0.0.1 地址</span>
+            <button type="submit" class="btn btn-primary btn-sm" id="locSubmitBtn">保存工具</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Tab 3：本地软件 / 脚本 -->
+      <div class="tab-pane" id="pane-cli">
+        <form id="cliForm" class="form-stack">
+          <div class="guide-banner">
+            可接入本地 Python / 批处理脚本、Antigravity CLI 或其他本地可执行程序。
+          </div>
+
+          <div class="form-row">
+            <label for="cliPath">程序或脚本路径</label>
+            <div class="input-group">
+              <input id="cliPath" class="input" type="text" required placeholder="选择 .exe / .py / .bat / .cmd 文件" />
+              <button type="button" class="btn btn-soft btn-sm" id="pickFileBtn">选择文件...</button>
+            </div>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label for="cliName">工具名称</label>
+              <input id="cliName" class="input" type="text" required placeholder="例如：文档整理脚本" />
+            </div>
+            <div class="form-row">
+              <label for="cliTimeout">超时时间（秒）</label>
+              <input id="cliTimeout" class="input" type="number" min="5" max="300" value="60" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label for="cliArgs">启动参数（可选，可用 {prompt} 代表任务内容）</label>
+            <input id="cliArgs" class="input" type="text" placeholder="留空则直接通过标准输入传入内容" />
+          </div>
+
+          <div class="form-row">
+            <label>能力标签</label>
+            <div class="cap-checks" id="cliCaps"></div>
+          </div>
+
+          <div class="form-footer">
+            <span class="hint-text">支持含中文和空格的文件路径</span>
+            <button type="submit" class="btn btn-primary" id="cliSubmitBtn">保存工具</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 2：手机扫码遥控 -->
+  <div class="modal-backdrop hidden" id="mobileRemoteModal" role="dialog" aria-modal="true" aria-labelledby="mobileModalTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="mobileModalTitle">手机扫码遥控</h3>
+          <p class="modal-sub">扫码后可在手机查看进度，并远程点击「放行下一步」或「立即停止」。</p>
+        </div>
+        <button type="button" class="btn-icon-close" id="closeMobileModalBtn" aria-label="关闭">×</button>
+      </div>
+
+      <div id="ntfyFeedbackBanner" class="feedback-banner hidden"></div>
+
+      <div class="qr-tabs" role="tablist">
+        <button type="button" class="qr-tab active" data-qr-mode="https" role="tab" aria-selected="true">通用扫码（推荐）</button>
+        <button type="button" class="qr-tab" data-qr-mode="deeplink" role="tab" aria-selected="false">客户端直达扫码</button>
+      </div>
+
+      <div class="qr-pane" id="qrPaneHttps">
+        <div class="qr-box">
+          <img id="qrImgHttps" class="qr-image" alt="通用扫码二维码" />
+        </div>
+        <div class="qr-info">
+          <div class="qr-badge">推荐方式</div>
+          <p class="qr-audience">适合：所有手机（iPhone / 安卓通用）及未安装 App 的用户</p>
+          <p class="qr-tip">请使用手机自带相机扫码（微信扫一扫会拦截链接）</p>
+          <code class="qr-url" id="httpsUrlPreview"></code>
+        </div>
+      </div>
+
+      <div class="qr-pane hidden" id="qrPaneDeeplink">
+        <div class="qr-box">
+          <img id="qrImgDeeplink" class="qr-image" alt="客户端直达二维码" />
+        </div>
+        <div class="qr-info">
+          <div class="qr-badge">客户端快捷订阅</div>
+          <p class="qr-audience">适合：已安装 ntfy 客户端、希望跳过浏览器一步唤醒软件的用户</p>
+          <p class="qr-tip">扫码后将直接打开 ntfy 客户端订阅当前频道</p>
+          <code class="qr-url" id="deepLinkPreview"></code>
+          <a id="openNtfyAppLink" href="#" class="btn btn-soft btn-sm" style="align-self:flex-start">直接唤起 App</a>
+        </div>
+      </div>
+
+      <div class="ntfy-controls">
+        <div class="ntfy-meta-row">
+          <span>当前频道：<strong id="ntfyMaskedTopic">加载中...</strong></span>
+          <span class="hint-text" id="ntfyListenerStatus">连接状态：准备中...</span>
+        </div>
+
+        <div class="ntfy-server-row">
+          <input id="ntfyServerInput" class="input" type="url" placeholder="https://ntfy.sh" />
+          <button type="button" class="btn btn-soft btn-sm" id="saveNtfyServerBtn">保存地址</button>
+        </div>
+
+        <div class="ntfy-action-row">
+          <button type="button" class="btn btn-soft btn-sm" id="copyTopicBtn">复制频道号</button>
+          <button type="button" class="btn btn-soft btn-sm" id="resetTopicBtn">更换新频道</button>
+          <button type="button" class="btn btn-primary btn-sm" id="sendNtfyTestBtn">发送测试通知</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 3：删除确认 -->
+  <div class="modal-backdrop hidden" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="modal-card modal-compact">
+      <h3 id="confirmTitle">删除这个工具？</h3>
+      <p id="confirmMessage" class="modal-sub"></p>
+      <div class="modal-footer-right">
+        <button type="button" class="btn btn-soft btn-sm" id="confirmCancelBtn">取消</button>
+        <button type="button" class="btn btn-danger btn-sm" id="confirmOkBtn">删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 轻提示 -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

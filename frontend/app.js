@@ -1,0 +1,1211 @@
+/* 流水线协同 · 前端交互逻辑（100% 离线原生 ES6） */
+
+(() => {
+  "use strict";
+
+  const CAPABILITIES = [
+    { key: "text", label: "写作" },
+    { key: "code", label: "代码" },
+    { key: "vision", label: "看图" },
+    { key: "desktop", label: "桌面" },
+  ];
+
+  const CAP_LABEL_MAP = Object.fromEntries(CAPABILITIES.map((c) => [c.key, c.label]));
+  const ADAPTER_LABEL_MAP = {
+    official_api: "云端 API",
+    local_http: "本机服务",
+    cli_mcp: "本地程序",
+  };
+
+  const state = {
+    token: "",
+    presets: [],
+    agents: [],
+    allAgents: [],
+    filterCap: "all",
+    slots: [],
+    skills: [],
+    activeTaskId: null,
+    activeTaskStatus: "idle",
+    latestDeliverable: "",
+    taskPollTimer: null,
+    ntfyPairing: null,
+    ntfyPollTimer: null,
+    pendingDeleteId: null,
+    dragPayload: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function escHtml(str) {
+    return String(str ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+  }
+
+  function showToast(message, type = "info", duration = 3400) {
+    const container = $("toastContainer");
+    const el = document.createElement("div");
+    el.className = `toast ${type}`;
+    el.textContent = message;
+    container.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transition = "opacity 0.2s ease";
+      setTimeout(() => el.remove(), 220);
+    }, duration);
+  }
+
+  function readInjectedToken() {
+    const meta = document.querySelector('meta[name="dsh-token"]');
+    return meta ? (meta.getAttribute("content") || "").trim() : "";
+  }
+
+  async function apiFetch(path, options = {}) {
+    const headers = Object.assign(
+      { "Content-Type": "application/json", "X-DSH-Token": state.token },
+      options.headers || {}
+    );
+    const resp = await fetch(path, Object.assign({}, options, { headers }));
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      data = null;
+    }
+    if (!resp.ok) {
+      const msg = (data && (data.detail || data.message)) || `请求失败（状态码 ${resp.status}）`;
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  function renderCapCheckboxes(containerId, selectedList) {
+    const selected = new Set(selectedList || ["text"]);
+    const el = $(containerId);
+    if (!el) return;
+    el.innerHTML = CAPABILITIES.map(
+      (c) => `
+      <label class="cap-check-item">
+        <input type="checkbox" value="${c.key}" ${selected.has(c.key) ? "checked" : ""} />
+        <span>${c.label}</span>
+      </label>`
+    ).join("");
+  }
+
+  function getSelectedCaps(containerId) {
+    const el = $(containerId);
+    if (!el) return ["text"];
+    const checked = Array.from(el.querySelectorAll('input[type="checkbox"]:checked')).map((i) => i.value);
+    return checked.length ? checked : ["text"];
+  }
+
+  // -------- 能力校验 --------
+  function checkAgentCompatibility(agentId, requiredCaps) {
+    if (!agentId || agentId === "__auto__") {
+      return { ok: true, missing: [], agent: null };
+    }
+    const agent = state.allAgents.find((a) => a.agent_id === agentId);
+    if (!agent) {
+      return { ok: false, missing: [], reason: "找不到该工具，可能已被删除", agent: null };
+    }
+    const agentCaps = new Set(agent.capabilities || []);
+    const req = requiredCaps && requiredCaps.length ? requiredCaps : ["text"];
+    const missing = req.filter((c) => !agentCaps.has(c));
+    if (missing.length > 0) {
+      const missingLabels = missing.map((c) => CAP_LABEL_MAP[c] || c).join("、");
+      return {
+        ok: false,
+        missing,
+        reason: `「${agent.display_name}」不支持当前步骤需要的能力（${missingLabels}），无法指派`,
+        agent,
+      };
+    }
+    return { ok: true, missing: [], agent };
+  }
+
+  // -------- 顶部筛选 --------
+  function initFilterPills() {
+    $("filterPills").addEventListener("click", (e) => {
+      const btn = e.target.closest(".pill");
+      if (!btn) return;
+      state.filterCap = btn.dataset.cap || "all";
+      document.querySelectorAll("#filterPills .pill").forEach((p) => {
+        p.classList.toggle("active", p === btn);
+      });
+      loadAgents();
+    });
+  }
+
+  // -------- 添加工具弹窗 --------
+  function initAddToolModal() {
+    const open = () => $("addToolModal").classList.remove("hidden");
+    const close = () => $("addToolModal").classList.add("hidden");
+
+    $("openAddToolBtn").addEventListener("click", open);
+    $("emptyAddToolBtn").addEventListener("click", open);
+    $("closeAddToolBtn").addEventListener("click", close);
+    $("addToolModal").addEventListener("click", (e) => {
+      if (e.target === $("addToolModal")) close();
+    });
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll(".tab-btn").forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-selected", String(active));
+        });
+        document.querySelectorAll(".tab-pane").forEach((p) => {
+          p.classList.toggle("active", p.id === `pane-${target}`);
+        });
+      });
+    });
+  }
+
+  async function loadPresets() {
+    const data = await apiFetch("/api/system/presets");
+    state.presets = data.presets || [];
+    const sel = $("vendorPresetSelect");
+    sel.innerHTML = state.presets
+      .map((p) => `<option value="${escHtml(p.id)}">${escHtml(p.name)}</option>`)
+      .join("");
+    if (state.presets.length > 0) {
+      applyPreset(state.presets[0].id, true);
+    }
+    sel.addEventListener("change", () => applyPreset(sel.value, false));
+  }
+
+  function applyPreset(presetId, isInit) {
+    const preset = state.presets.find((p) => p.id === presetId);
+    if (!preset) return;
+    $("vendorGuideBanner").innerHTML = `<strong>获取方式：</strong>${escHtml(preset.key_guide)}`;
+    $("offBaseUrl").value = preset.base_url || "";
+    $("offModel").value = preset.model_name || "";
+    const needKey = preset.requires_api_key !== false;
+    $("offApiKey").required = needKey;
+    $("offApiKey").placeholder = needKey
+      ? "粘贴你的 API Key"
+      : "本机免密模型，可留空";
+    if (!isInit || !$("offName").value.trim()) {
+      $("offName").value = preset.display_name_default || "";
+    }
+    renderCapCheckboxes("offCaps", preset.default_capabilities || ["text"]);
+  }
+
+  function initOfficialForm() {
+    $("toggleApiKeyBtn").addEventListener("click", () => {
+      const inp = $("offApiKey");
+      const isPwd = inp.type === "password";
+      inp.type = isPwd ? "text" : "password";
+      $("toggleApiKeyBtn").textContent = isPwd ? "隐藏" : "显示";
+    });
+
+    $("officialForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("offSubmitBtn");
+      btn.disabled = true;
+      btn.textContent = "保存中...";
+      try {
+        const payload = {
+          display_name: $("offName").value.trim(),
+          adapter_type: "official_api",
+          endpoint_config: {
+            base_url: $("offBaseUrl").value.trim(),
+            model_name: $("offModel").value.trim(),
+            timeout_sec: Number($("offTimeout").value) || 60,
+            vendor_preset: $("vendorPresetSelect").value || null,
+          },
+          api_key: $("offApiKey").value.trim(),
+          capabilities: getSelectedCaps("offCaps"),
+        };
+        const created = await apiFetch("/api/agents", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        $("offApiKey").value = "";
+        $("addToolModal").classList.add("hidden");
+        showToast(`已添加「${created.display_name}」`, "success");
+        await refreshAgentsAndSlots();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "保存工具";
+      }
+    });
+  }
+
+  function openQuickAttach({ name, baseUrl, caps }) {
+    $("quickAttachBox").classList.remove("hidden");
+    $("qaTitle").textContent = baseUrl ? `接入 ${baseUrl}` : "手动接入本机服务";
+    $("locName").value = name || "";
+    $("locBaseUrl").value = baseUrl || "http://127.0.0.1:";
+    renderCapCheckboxes("locCaps", caps || ["text"]);
+    $("locName").focus();
+  }
+
+  function initLocalTab() {
+    $("qaCancelBtn").addEventListener("click", () => $("quickAttachBox").classList.add("hidden"));
+    $("manualLocalBtn").addEventListener("click", () => {
+      openQuickAttach({ name: "", baseUrl: "http://127.0.0.1:", caps: ["text"] });
+    });
+
+    $("scanLocalBtn").addEventListener("click", async () => {
+      const btn = $("scanLocalBtn");
+      const box = $("scanResults");
+      btn.disabled = true;
+      btn.textContent = "扫描中...";
+      box.innerHTML = `<div class="scan-empty">正在检测本机常用端口...</div>`;
+      try {
+        const res = await apiFetch("/api/system/scan-ports");
+        const services = res.services || [];
+        if (!services.length) {
+          box.innerHTML = `<div class="scan-empty">暂未发现运行中的本机服务（已检测：${(res.scanned_ports || []).join("、")}）。</div>`;
+          return;
+        }
+        box.innerHTML = services
+          .map(
+            (s, idx) => `
+          <div class="scan-card">
+            <div class="scan-card-top">
+              <span class="port-badge">:${escHtml(s.port)}</span>
+              <span class="hint-text">${s.already_registered ? "已添加" : `${s.latency_ms}ms`}</span>
+            </div>
+            <strong style="font-size:13px">${escHtml(s.service_name)}</strong>
+            <div class="hint-text" style="word-break:break-all">${escHtml(s.base_url)}</div>
+            <button type="button" class="btn btn-primary btn-xs" data-attach-idx="${idx}" ${s.already_registered ? "disabled" : ""}>
+              ${s.already_registered ? "已在列表" : "添加"}
+            </button>
+          </div>`
+          )
+          .join("");
+        box.querySelectorAll("[data-attach-idx]").forEach((attachBtn) => {
+          attachBtn.addEventListener("click", () => {
+            const svc = services[Number(attachBtn.dataset.attachIdx)];
+            if (svc) {
+              openQuickAttach({
+                name: svc.service_name,
+                baseUrl: svc.base_url,
+                caps: svc.default_capabilities || ["text"],
+              });
+            }
+          });
+        });
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "扫描本机服务";
+      }
+    });
+
+    $("localForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("locSubmitBtn");
+      btn.disabled = true;
+      btn.textContent = "保存中...";
+      try {
+        const payload = {
+          display_name: $("locName").value.trim(),
+          adapter_type: "local_http",
+          endpoint_config: {
+            base_url: $("locBaseUrl").value.trim(),
+            timeout_sec: Number($("locTimeout").value) || 30,
+          },
+          capabilities: getSelectedCaps("locCaps"),
+        };
+        const created = await apiFetch("/api/agents", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        $("quickAttachBox").classList.add("hidden");
+        $("addToolModal").classList.add("hidden");
+        showToast(`已添加本机服务「${created.display_name}」`, "success");
+        await refreshAgentsAndSlots();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "保存工具";
+      }
+    });
+  }
+
+  function initCliTab() {
+    renderCapCheckboxes("cliCaps", ["desktop"]);
+
+    $("pickFileBtn").addEventListener("click", async () => {
+      const btn = $("pickFileBtn");
+      btn.disabled = true;
+      btn.textContent = "选择中...";
+      try {
+        const res = await apiFetch("/api/system/pick-file", { method: "POST" });
+        if (res.selected && res.file_path) {
+          $("cliPath").value = res.file_path;
+          if (!$("cliName").value.trim() && res.file_name) {
+            $("cliName").value = res.file_name.replace(/\.[^.]+$/, "");
+          }
+          showToast(res.message || "已填入文件路径", "info", 2600);
+        } else if (res.message && res.message !== "已取消选择") {
+          showToast(res.message, "error");
+        }
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "选择文件...";
+      }
+    });
+
+    $("cliForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("cliSubmitBtn");
+      btn.disabled = true;
+      btn.textContent = "保存中...";
+      try {
+        const payload = {
+          display_name: $("cliName").value.trim(),
+          adapter_type: "cli_mcp",
+          endpoint_config: {
+            command_path: $("cliPath").value.trim(),
+            args: $("cliArgs").value.trim(),
+            timeout_sec: Number($("cliTimeout").value) || 60,
+          },
+          capabilities: getSelectedCaps("cliCaps"),
+        };
+        const created = await apiFetch("/api/agents", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        $("cliPath").value = "";
+        $("cliName").value = "";
+        $("cliArgs").value = "";
+        $("addToolModal").classList.add("hidden");
+        showToast(`已添加本地程序「${created.display_name}」`, "success");
+        await refreshAgentsAndSlots();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "保存工具";
+      }
+    });
+  }
+
+  // -------- 工具箱渲染 --------
+  function formatAgentMeta(agent) {
+    const cfg = agent.endpoint_config || {};
+    if (agent.adapter_type === "official_api") {
+      return `${cfg.model_name || "未填模型"} · ${cfg.base_url || ""}`;
+    }
+    if (agent.adapter_type === "local_http") {
+      return cfg.base_url || "http://127.0.0.1";
+    }
+    return cfg.command_path || "本地程序";
+  }
+
+  function renderAgents() {
+    const listEl = $("agentList");
+    const emptyEl = $("agentEmptyState");
+
+    const total = state.allAgents.length;
+    const okCount = state.allAgents.filter((a) => a.last_test_ok).length;
+    $("headerStats").textContent = `已添加 ${total} 个 · 可用 ${okCount} 个`;
+
+    if (!state.agents.length) {
+      listEl.innerHTML = "";
+      emptyEl.classList.remove("hidden");
+      return;
+    }
+    emptyEl.classList.add("hidden");
+
+    listEl.innerHTML = state.agents
+      .map((a) => {
+        const statusCls = a.status === "disabled" ? "disabled" : a.status === "cooldown" ? "cooldown" : "idle";
+        const healthText =
+          a.last_test_ok === true
+            ? `连通${a.last_latency_ms ? ` ${a.last_latency_ms}ms` : ""}`
+            : a.last_test_ok === false
+              ? "连接失败"
+              : "未测试";
+        const healthCls = a.last_test_ok === true ? "ok" : a.last_test_ok === false ? "fail" : "";
+        const capsHtml = (a.capabilities || [])
+          .map((c) => `<span class="cap-tag">${escHtml(CAP_LABEL_MAP[c] || c)}</span>`)
+          .join("");
+        return `
+        <div class="agent-mini-card ${a.status === "disabled" ? "is-disabled" : ""}" draggable="true" data-drag-agent="${escHtml(a.agent_id)}">
+          <div class="agent-mini-top">
+            <div class="agent-mini-name-wrap">
+              <span class="status-dot ${statusCls}" title="状态：${escHtml(a.status)}"></span>
+              <span class="agent-mini-name">${escHtml(a.display_name)}</span>
+            </div>
+            <span class="socket-badge ${escHtml(a.adapter_type)}">${escHtml(ADAPTER_LABEL_MAP[a.adapter_type] || a.adapter_type)}</span>
+          </div>
+          <div class="agent-mini-meta" title="${escHtml(formatAgentMeta(a))}">${escHtml(formatAgentMeta(a))}</div>
+          <div class="agent-mini-caps">${capsHtml}</div>
+          <div class="agent-mini-actions">
+            <span class="health-chip ${healthCls}">${escHtml(healthText)}</span>
+            <div class="mini-btn-group">
+              <button type="button" class="btn btn-soft btn-xs" data-act="test" data-id="${escHtml(a.agent_id)}">测试</button>
+              <button type="button" class="btn btn-soft btn-xs" data-act="toggle" data-id="${escHtml(a.agent_id)}">${a.status === "disabled" ? "启用" : "停用"}</button>
+              <button type="button" class="btn btn-danger-soft btn-xs" data-act="delete" data-id="${escHtml(a.agent_id)}">删除</button>
+            </div>
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    listEl.querySelectorAll(".agent-mini-card").forEach((card) => {
+      card.addEventListener("dragstart", (e) => {
+        const agentId = card.dataset.dragAgent;
+        state.dragPayload = { type: "agent", agentId };
+        e.dataTransfer.effectAllowed = "copy";
+        e.dataTransfer.setData("text/plain", `agent:${agentId}`);
+      });
+      card.addEventListener("dragend", () => {
+        state.dragPayload = null;
+        clearSlotDropHighlights();
+      });
+    });
+
+    listEl.querySelectorAll("[data-act]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.id;
+        const act = btn.dataset.act;
+        const agent = state.allAgents.find((x) => x.agent_id === id);
+        if (!agent) return;
+        if (act === "test") handleTestAgent(agent, btn);
+        if (act === "toggle") handleToggleAgent(agent);
+        if (act === "delete") openDeleteConfirm(agent);
+      });
+    });
+  }
+
+  function initAutoMatchDrag() {
+    const autoCard = document.querySelector(".auto-match-card");
+    if (!autoCard) return;
+    autoCard.addEventListener("dragstart", (e) => {
+      state.dragPayload = { type: "agent", agentId: "__auto__" };
+      e.dataTransfer.effectAllowed = "copy";
+      e.dataTransfer.setData("text/plain", "agent:__auto__");
+    });
+    autoCard.addEventListener("dragend", () => {
+      state.dragPayload = null;
+      clearSlotDropHighlights();
+    });
+  }
+
+  async function loadAgents() {
+    const qs = state.filterCap !== "all" ? `?capability=${encodeURIComponent(state.filterCap)}` : "";
+    const [filteredData, allData] = await Promise.all([
+      apiFetch(`/api/agents${qs}`),
+      state.filterCap === "all" ? Promise.resolve(null) : apiFetch("/api/agents"),
+    ]);
+    state.agents = filteredData.agents || [];
+    state.allAgents = allData ? allData.agents || [] : state.agents;
+    renderAgents();
+  }
+
+  async function refreshAgentsAndSlots() {
+    await loadAgents();
+    renderSlots();
+  }
+
+  async function handleTestAgent(agent, btn) {
+    btn.disabled = true;
+    btn.textContent = "测试中";
+    try {
+      const res = await apiFetch(`/api/agents/${encodeURIComponent(agent.agent_id)}/test`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        showToast(`「${agent.display_name}」连接正常（${res.latency_ms}ms）`, "success");
+      } else {
+        showToast(`「${agent.display_name}」连接失败：${res.message}`, "error", 5000);
+      }
+      await loadAgents();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "测试";
+    }
+  }
+
+  async function handleToggleAgent(agent) {
+    const nextStatus = agent.status === "disabled" ? "idle" : "disabled";
+    try {
+      await apiFetch(`/api/agents/${encodeURIComponent(agent.agent_id)}/status`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      showToast(nextStatus === "idle" ? `已启用「${agent.display_name}」` : `已停用「${agent.display_name}」`, "info", 2200);
+      await refreshAgentsAndSlots();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  function openDeleteConfirm(agent) {
+    state.pendingDeleteId = agent.agent_id;
+    $("confirmTitle").textContent = `删除「${agent.display_name}」？`;
+    $("confirmMessage").textContent = "会一并清除本地保存的密钥，已指派给它的步骤将改为自动分配。";
+    $("confirmModal").classList.remove("hidden");
+  }
+
+  function initConfirmModal() {
+    const close = () => {
+      state.pendingDeleteId = null;
+      $("confirmModal").classList.add("hidden");
+    };
+    $("confirmCancelBtn").addEventListener("click", close);
+    $("confirmModal").addEventListener("click", (e) => {
+      if (e.target === $("confirmModal")) close();
+    });
+    $("confirmOkBtn").addEventListener("click", async () => {
+      const id = state.pendingDeleteId;
+      if (!id) return;
+      try {
+        await apiFetch(`/api/agents/${encodeURIComponent(id)}`, { method: "DELETE" });
+        close();
+        showToast("已删除该工具", "success");
+        await refreshAgentsAndSlots();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  }
+
+  // -------- 执行步骤画布 --------
+  function clearSlotDropHighlights() {
+    document.querySelectorAll(".slot-card").forEach((c) => {
+      c.classList.remove("drop-valid", "drop-invalid", "drop-reorder");
+    });
+  }
+
+  async function loadWorkbenchData() {
+    const [wf, sk, ag] = await Promise.all([
+      apiFetch("/api/workflows/default"),
+      apiFetch("/api/workflows/skills"),
+      apiFetch("/api/agents"),
+    ]);
+    state.slots = wf.slots || [];
+    state.skills = sk.skills || [];
+    state.allAgents = ag.agents || [];
+    state.agents = state.filterCap === "all"
+      ? state.allAgents
+      : state.allAgents.filter((a) => (a.capabilities || []).includes(state.filterCap));
+    renderAgents();
+    renderSlots();
+  }
+
+  function renderSlots() {
+    const box = $("slotsContainer");
+    if (!box) return;
+    if (!state.slots.length) {
+      box.innerHTML = `<div class="scan-empty">还没有步骤，点击右上角「+ 添加步骤」开始。</div>`;
+      return;
+    }
+
+    const agentOptions = (selectedId) => {
+      const base = `<option value="">自动分配（按能力匹配）</option>`;
+      return (
+        base +
+        state.allAgents
+          .map(
+            (a) =>
+              `<option value="${escHtml(a.agent_id)}" ${a.agent_id === selectedId ? "selected" : ""}>${escHtml(a.display_name)}</option>`
+          )
+          .join("")
+      );
+    };
+
+    const skillOptions = (selectedPath) => {
+      const base = `<option value="">不使用指南</option>`;
+      const hasCustom = selectedPath && !state.skills.some((s) => s.skill_path === selectedPath);
+      const customOpt = hasCustom
+        ? `<option value="${escHtml(selectedPath)}" selected>${escHtml(selectedPath)}</option>`
+        : "";
+      return (
+        base +
+        customOpt +
+        state.skills
+          .map(
+            (s) =>
+              `<option value="${escHtml(s.skill_path)}" ${s.skill_path === selectedPath ? "selected" : ""}>${escHtml(s.name)}</option>`
+          )
+          .join("")
+      );
+    };
+
+    box.innerHTML = state.slots
+      .map((slot, idx) => {
+        const reqSet = new Set(slot.required_capabilities?.length ? slot.required_capabilities : ["text"]);
+        const capChips = CAPABILITIES.map(
+          (c) => `
+          <label class="slot-cap-chip ${reqSet.has(c.key) ? "active" : ""}" data-cap-key="${c.key}">
+            <input type="checkbox" value="${c.key}" ${reqSet.has(c.key) ? "checked" : ""} />
+            <span>${c.label}</span>
+          </label>`
+        ).join("");
+
+        return `
+        <div class="slot-card" draggable="true" data-slot-idx="${idx}">
+          <div class="slot-head">
+            <span class="slot-step-pill">第 ${idx + 1} 步</span>
+            <div class="slot-order-btns">
+              <button type="button" class="btn btn-soft btn-xs" data-move="up" ${idx === 0 ? "disabled" : ""}>前移</button>
+              <button type="button" class="btn btn-soft btn-xs" data-move="down" ${idx === state.slots.length - 1 ? "disabled" : ""}>后移</button>
+              <button type="button" class="btn btn-danger-soft btn-xs" data-remove="1" ${state.slots.length <= 1 ? "disabled" : ""}>删除</button>
+            </div>
+          </div>
+
+          <input class="slot-role-input" data-field="role_name" value="${escHtml(slot.role_name)}" placeholder="步骤名称，如：大纲规划" />
+
+          <div class="slot-dropzone">
+            <div class="slot-dropzone-label">
+              <span>执行工具</span>
+              <span class="drop-hint-badge">支持拖入</span>
+            </div>
+            <select class="slot-select" data-field="bound_agent_id">${agentOptions(slot.bound_agent_id)}</select>
+          </div>
+
+          <div>
+            <div class="slot-dropzone-label" style="margin-bottom:4px">
+              <span>所需能力</span>
+            </div>
+            <div class="slot-caps-row">${capChips}</div>
+          </div>
+
+          <div>
+            <div class="slot-dropzone-label" style="margin-bottom:4px">
+              <span>步骤指南</span>
+            </div>
+            <select class="slot-select" data-field="skill_path">${skillOptions(slot.skill_path)}</select>
+          </div>
+
+          <div class="slot-approval-row">
+            <label class="approval-toggle">
+              <input type="checkbox" data-field="require_approval" ${slot.require_approval ? "checked" : ""} />
+              <span>完成后需手机确认放行</span>
+            </label>
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    box.querySelectorAll(".slot-card").forEach((card) => {
+      const idx = Number(card.dataset.slotIdx);
+
+      card.addEventListener("dragstart", (e) => {
+        if (e.target.closest("input, select, button")) {
+          e.preventDefault();
+          return;
+        }
+        state.dragPayload = { type: "slot", index: idx };
+        card.classList.add("dragging");
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", `slot:${idx}`);
+      });
+
+      card.addEventListener("dragend", () => {
+        card.classList.remove("dragging");
+        state.dragPayload = null;
+        clearSlotDropHighlights();
+      });
+
+      card.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        if (!state.dragPayload) return;
+        if (state.dragPayload.type === "slot") {
+          if (state.dragPayload.index !== idx) {
+            card.classList.add("drop-reorder");
+          }
+          return;
+        }
+        if (state.dragPayload.type === "agent") {
+          const check = checkAgentCompatibility(
+            state.dragPayload.agentId,
+            state.slots[idx].required_capabilities
+          );
+          card.classList.toggle("drop-valid", check.ok);
+          card.classList.toggle("drop-invalid", !check.ok);
+        }
+      });
+
+      card.addEventListener("dragleave", () => {
+        card.classList.remove("drop-valid", "drop-invalid", "drop-reorder");
+      });
+
+      card.addEventListener("drop", (e) => {
+        e.preventDefault();
+        clearSlotDropHighlights();
+        const payload = state.dragPayload;
+        if (!payload) return;
+
+        if (payload.type === "slot") {
+          if (payload.index === idx) return;
+          const [moved] = state.slots.splice(payload.index, 1);
+          state.slots.splice(idx, 0, moved);
+          renderSlots();
+          return;
+        }
+
+        if (payload.type === "agent") {
+          if (payload.agentId === "__auto__") {
+            state.slots[idx].bound_agent_id = null;
+            renderSlots();
+            showToast(`第 ${idx + 1} 步已设为自动分配`, "info", 2200);
+            return;
+          }
+          const check = checkAgentCompatibility(
+            payload.agentId,
+            state.slots[idx].required_capabilities
+          );
+          if (!check.ok) {
+            showToast(check.reason, "error", 4400);
+            return;
+          }
+          state.slots[idx].bound_agent_id = payload.agentId;
+          renderSlots();
+          showToast(`已将「${check.agent.display_name}」指派到第 ${idx + 1} 步`, "success", 2400);
+        }
+      });
+
+      card.querySelector('[data-field="role_name"]').addEventListener("input", (e) => {
+        state.slots[idx].role_name = e.target.value;
+      });
+
+      const agentSel = card.querySelector('[data-field="bound_agent_id"]');
+      agentSel.addEventListener("change", (e) => {
+        const chosen = e.target.value || null;
+        if (chosen) {
+          const check = checkAgentCompatibility(chosen, state.slots[idx].required_capabilities);
+          if (!check.ok) {
+            showToast(check.reason, "error", 4400);
+            e.target.value = state.slots[idx].bound_agent_id || "";
+            return;
+          }
+        }
+        state.slots[idx].bound_agent_id = chosen;
+      });
+
+      card.querySelector('[data-field="skill_path"]').addEventListener("change", (e) => {
+        state.slots[idx].skill_path = e.target.value || null;
+      });
+
+      card.querySelector('[data-field="require_approval"]').addEventListener("change", (e) => {
+        state.slots[idx].require_approval = e.target.checked;
+      });
+
+      card.querySelectorAll(".slot-cap-chip input").forEach((chk) => {
+        chk.addEventListener("change", () => {
+          const selected = Array.from(card.querySelectorAll(".slot-cap-chip input:checked")).map((i) => i.value);
+          const nextCaps = selected.length ? selected : ["text"];
+          state.slots[idx].required_capabilities = nextCaps;
+
+          if (state.slots[idx].bound_agent_id) {
+            const check = checkAgentCompatibility(state.slots[idx].bound_agent_id, nextCaps);
+            if (!check.ok) {
+              state.slots[idx].bound_agent_id = null;
+              showToast("原指派工具不满足新的能力要求，已切换为自动分配", "info", 3600);
+            }
+          }
+          renderSlots();
+        });
+      });
+
+      card.querySelector('[data-move="up"]').addEventListener("click", () => {
+        if (idx <= 0) return;
+        [state.slots[idx - 1], state.slots[idx]] = [state.slots[idx], state.slots[idx - 1]];
+        renderSlots();
+      });
+
+      card.querySelector('[data-move="down"]').addEventListener("click", () => {
+        if (idx >= state.slots.length - 1) return;
+        [state.slots[idx + 1], state.slots[idx]] = [state.slots[idx], state.slots[idx + 1]];
+        renderSlots();
+      });
+
+      card.querySelector('[data-remove="1"]').addEventListener("click", () => {
+        if (state.slots.length <= 1) return;
+        state.slots.splice(idx, 1);
+        renderSlots();
+      });
+    });
+  }
+
+  function setCanvasLocked(locked) {
+    $("canvasLockOverlay").classList.toggle("hidden", !locked);
+    $("addSlotBtn").disabled = locked;
+    $("saveSlotsBtn").disabled = locked;
+  }
+
+  function updateHeroStatus(status) {
+    state.activeTaskStatus = status;
+    const pill = $("heroStatusPill");
+    pill.className = "hero-status-pill";
+    const map = {
+      idle: { text: "待命", cls: "" },
+      queued: { text: "准备中", cls: "is-running" },
+      running: { text: "运行中", cls: "is-running" },
+      waiting_approval: { text: "等待确认", cls: "is-waiting" },
+      completed: { text: "已完成", cls: "is-done" },
+      stopped: { text: "已停止", cls: "is-stopped" },
+      failed: { text: "执行失败", cls: "is-stopped" },
+    };
+    const item = map[status] || { text: status, cls: "" };
+    pill.textContent = item.text;
+    if (item.cls) pill.classList.add(item.cls);
+
+    const active = ["queued", "running", "waiting_approval"].includes(status);
+    setCanvasLocked(active);
+    $("runTaskBtn").disabled = active;
+    $("forceStopTaskBtn").classList.toggle("hidden", !active);
+    $("approveTaskBtn").classList.toggle("hidden", status !== "waiting_approval");
+  }
+
+  function initWorkbench() {
+    $("addSlotBtn").addEventListener("click", () => {
+      state.slots.push({
+        slot_id: "",
+        step_order: state.slots.length + 1,
+        role_name: `步骤 ${state.slots.length + 1}`,
+        bound_agent_id: null,
+        required_capabilities: ["text"],
+        skill_path: "skills_builtin/02_executor.md",
+        require_approval: false,
+      });
+      renderSlots();
+    });
+
+    $("saveSlotsBtn").addEventListener("click", async () => {
+      const btn = $("saveSlotsBtn");
+      btn.disabled = true;
+      btn.textContent = "保存中...";
+      try {
+        const normalized = state.slots.map((s, i) => ({
+          slot_id: s.slot_id || null,
+          step_order: i + 1,
+          role_name: (s.role_name || `步骤 ${i + 1}`).trim(),
+          bound_agent_id: s.bound_agent_id || null,
+          required_capabilities: s.required_capabilities?.length ? s.required_capabilities : ["text"],
+          skill_path: s.skill_path || null,
+          require_approval: Boolean(s.require_approval),
+        }));
+        const res = await apiFetch("/api/workflows/slots", {
+          method: "PUT",
+          body: JSON.stringify({ flow_id: "default", slots: normalized }),
+        });
+        state.slots = res.slots || [];
+        renderSlots();
+        showToast("步骤已保存", "success", 2600);
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "保存";
+      }
+    });
+
+    $("runTaskBtn").addEventListener("click", async () => {
+      const prompt = $("taskPromptInput").value.trim();
+      if (!prompt) {
+        showToast("请先输入任务内容", "error");
+        $("taskPromptInput").focus();
+        return;
+      }
+      try {
+        const res = await apiFetch("/api/tasks/run", {
+          method: "POST",
+          body: JSON.stringify({
+            prompt,
+            flow_id: "default",
+            user_input: $("taskExtraInput").value.trim(),
+          }),
+        });
+        state.activeTaskId = res.task_id;
+        updateHeroStatus("running");
+        showToast(`任务 ${res.task_id} 已开始运行`, "success", 2800);
+        startTaskPolling(res.task_id);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    $("approveTaskBtn").addEventListener("click", async () => {
+      if (!state.activeTaskId) return;
+      try {
+        const res = await apiFetch(`/api/tasks/${encodeURIComponent(state.activeTaskId)}/approve`, {
+          method: "POST",
+        });
+        showToast(res.message || "已放行，继续执行下一步", "success");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    $("forceStopTaskBtn").addEventListener("click", async () => {
+      if (!state.activeTaskId) return;
+      try {
+        const res = await apiFetch(`/api/tasks/${encodeURIComponent(state.activeTaskId)}/force-stop`, {
+          method: "POST",
+        });
+        showToast(res.message || "任务已停止", "info", 3600);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    $("copyDeliverableBtn").addEventListener("click", async () => {
+      const text = state.latestDeliverable || $("liveTaskDeliverable").textContent || "";
+      if (!text.trim()) {
+        showToast("暂无可复制的内容", "info");
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast("结果已复制", "success", 2400);
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+        showToast("结果已复制", "success", 2400);
+      }
+    });
+  }
+
+  function renderTimeline(logs) {
+    const box = $("liveTaskLogs");
+    if (!logs || !logs.length) {
+      box.innerHTML = `<div class="timeline-empty">任务已启动，正在执行第一步...</div>`;
+      return;
+    }
+    box.innerHTML = logs
+      .map((l) => {
+        const st = String(l.status || "").toLowerCase();
+        const summary = String(l.summary || "");
+        let cls = "";
+        if (summary.includes("顶班") || summary.includes("切换") || st.includes("fallback")) {
+          cls = "status-fallback";
+        } else if (st.includes("wait") || st.includes("approval")) {
+          cls = "status-waiting";
+        } else if (st.includes("fail") || st.includes("error") || st.includes("stop")) {
+          cls = "status-error";
+        } else if (st.includes("done") || st.includes("ok") || st.includes("complete")) {
+          cls = "status-done";
+        }
+        const latency = l.duration_ms ? `<span class="timeline-latency">${l.duration_ms}ms</span>` : "";
+        return `
+        <div class="timeline-item ${cls}">
+          <div class="timeline-top">
+            <span class="timeline-status">[${escHtml(l.status || "INFO")}]</span>
+            ${latency}
+          </div>
+          <div class="timeline-summary">${escHtml(summary)}</div>
+        </div>`;
+      })
+      .join("");
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function startTaskPolling(taskId) {
+    clearInterval(state.taskPollTimer);
+    const poll = async () => {
+      try {
+        const data = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+        const statusMap = {
+          queued: "准备中",
+          running: "运行中",
+          waiting_approval: "等待手机确认",
+          completed: "已完成",
+          stopped: "已停止",
+          failed: "执行失败",
+        };
+        $("liveTaskBadge").textContent = `${taskId} · ${statusMap[data.status] || data.status}`;
+        updateHeroStatus(data.status);
+        renderTimeline(data.logs || []);
+
+        const output = data.deliverable || data.summary || "正在生成结果...";
+        state.latestDeliverable = data.deliverable || "";
+        $("liveTaskDeliverable").textContent = output;
+
+        if (["completed", "stopped", "failed"].includes(data.status)) {
+          clearInterval(state.taskPollTimer);
+          state.taskPollTimer = null;
+          loadAgents().catch(() => {});
+        }
+      } catch {
+        // 静默重试
+      }
+    };
+    poll();
+    state.taskPollTimer = setInterval(poll, 1100);
+  }
+
+  // -------- 手机扫码遥控 --------
+  function renderNtfyPairing(info) {
+    state.ntfyPairing = info;
+    $("qrImgHttps").src = info.https_qr || "";
+    $("qrImgDeeplink").src = info.deep_link_qr || "";
+    $("httpsUrlPreview").textContent = info.https_url || "";
+    $("deepLinkPreview").textContent = info.deep_link || "";
+    $("openNtfyAppLink").href = info.deep_link || "#";
+    $("ntfyMaskedTopic").textContent = info.out_topic_masked || info.out_topic || "";
+    if ($("ntfyServerInput").value.trim() !== (info.server_url || "")) {
+      $("ntfyServerInput").value = info.server_url || "https://ntfy.sh";
+    }
+    $("ntfyListenerStatus").textContent = info.listener_connected
+      ? "连接状态：已连接"
+      : info.listener_running
+        ? "连接状态：重连中..."
+        : "连接状态：就绪";
+
+    const fb = info.last_command_feedback;
+    const fbBox = $("ntfyFeedbackBanner");
+    if (fb && fb.action_label) {
+      fbBox.classList.remove("hidden");
+      const detailMsg = fb.result?.message ? `（${fb.result.message}）` : "";
+      fbBox.textContent = `已收到手机操作：【${fb.action_label}】${detailMsg}`;
+    } else {
+      fbBox.classList.add("hidden");
+    }
+  }
+
+  async function refreshNtfyPairing() {
+    try {
+      const info = await apiFetch("/api/ntfy/pairing");
+      renderNtfyPairing(info);
+    } catch (err) {
+      showToast(`获取配对信息失败：${err.message}`, "error");
+    }
+  }
+
+  function initMobileRemoteModal() {
+    const close = () => {
+      $("mobileRemoteModal").classList.add("hidden");
+      clearInterval(state.ntfyPollTimer);
+      state.ntfyPollTimer = null;
+    };
+
+    $("openMobileRemoteBtn").addEventListener("click", async () => {
+      $("mobileRemoteModal").classList.remove("hidden");
+      await refreshNtfyPairing();
+      clearInterval(state.ntfyPollTimer);
+      state.ntfyPollTimer = setInterval(refreshNtfyPairing, 3000);
+    });
+
+    $("closeMobileModalBtn").addEventListener("click", close);
+    $("mobileRemoteModal").addEventListener("click", (e) => {
+      if (e.target === $("mobileRemoteModal")) close();
+    });
+
+    document.querySelectorAll(".qr-tab").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        const mode = tab.dataset.qrMode;
+        document.querySelectorAll(".qr-tab").forEach((t) => {
+          const active = t === tab;
+          t.classList.toggle("active", active);
+          t.setAttribute("aria-selected", String(active));
+        });
+        $("qrPaneHttps").classList.toggle("hidden", mode !== "https");
+        $("qrPaneDeeplink").classList.toggle("hidden", mode !== "deeplink");
+      });
+    });
+
+    $("copyTopicBtn").addEventListener("click", async () => {
+      const topic = state.ntfyPairing?.out_topic || "";
+      if (!topic) return;
+      try {
+        await navigator.clipboard.writeText(topic);
+        showToast("已复制频道号", "success", 2600);
+      } catch {
+        showToast(`频道号：${topic}`, "info", 4800);
+      }
+    });
+
+    $("resetTopicBtn").addEventListener("click", async () => {
+      const btn = $("resetTopicBtn");
+      btn.disabled = true;
+      try {
+        const info = await apiFetch("/api/ntfy/reset", { method: "POST" });
+        renderNtfyPairing(info);
+        showToast("已更换为新频道，旧链接已失效", "success", 3400);
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("saveNtfyServerBtn").addEventListener("click", async () => {
+      const serverUrl = $("ntfyServerInput").value.trim();
+      if (!serverUrl) return;
+      try {
+        const info = await apiFetch("/api/ntfy/config", {
+          method: "PUT",
+          body: JSON.stringify({ server_url: serverUrl }),
+        });
+        renderNtfyPairing(info);
+        showToast("服务器地址已更新", "success", 2600);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    $("sendNtfyTestBtn").addEventListener("click", async () => {
+      const btn = $("sendNtfyTestBtn");
+      btn.disabled = true;
+      btn.textContent = "发送中...";
+      try {
+        const res = await apiFetch("/api/ntfy/test", { method: "POST" });
+        if (res.ok) {
+          showToast("测试通知已发送，可在手机上点击按钮试试效果", "success", 4600);
+        } else {
+          showToast(res.message || "发送失败", "error", 5200);
+        }
+        if (res.pairing) renderNtfyPairing(res.pairing);
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "发送测试通知";
+      }
+    });
+  }
+
+  async function bootstrap() {
+    state.token = readInjectedToken();
+    if (!state.token) {
+      showToast("缺少本地安全令牌，请通过软件主程序打开", "error", 6000);
+      return;
+    }
+
+    initFilterPills();
+    initAddToolModal();
+    initOfficialForm();
+    initLocalTab();
+    initCliTab();
+    initAutoMatchDrag();
+    initConfirmModal();
+    initWorkbench();
+    initMobileRemoteModal();
+
+    try {
+      await Promise.all([loadPresets(), loadWorkbenchData()]);
+    } catch (err) {
+      showToast(`加载数据失败：${err.message}`, "error", 5000);
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", bootstrap);
+})();
