@@ -26,7 +26,7 @@
 
 ## 下载与安装
 
-前往本仓库 **Releases** 页面下载最新 Windows 安装包 `LocalAgentOrchestrator-Setup-v4.0.0.exe`，双击安装即可使用。
+前往本仓库 **Releases** 页面下载最新 Windows 安装包（如 `LocalAgentOrchestrator-Setup-v4.1.0.exe`），双击安装即可使用（历史版本均在 Releases 中保留）。
 
 用户数据默认保存在 `%LOCALAPPDATA%\LocalAgentOrchestrator\data\`，覆盖升级不会丢失已有配置和记录。
 
