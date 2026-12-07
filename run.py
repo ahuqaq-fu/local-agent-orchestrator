@@ -15,8 +15,8 @@ from typing import Any, Callable, TextIO
 
 from app.config import BASE_DIR, DATA_DIR, DB_PATH, HOST, PORT, SECURITY_FILE_PATH
 
-WINDOW_TITLE = "流水线协同"
-APP_USER_MODEL_ID = "LocalAgentOrchestrator.PipelineCollab.Desktop"
+WINDOW_TITLE = "mobirail"
+APP_USER_MODEL_ID = "MobiRail.Desktop.App"
 
 
 def _ensure_safe_stdio() -> TextIO | None:
@@ -167,7 +167,7 @@ class _NativeTrayController:
 
             tray = WinForms.NotifyIcon()
             tray.Icon = icon_obj
-            tray.Text = "流水线协同 v1.0.0（后台挂活中）"
+            tray.Text = "mobirail v1.0.0（后台挂活中）"
             tray.Visible = True
 
             menu = WinForms.ContextMenuStrip()
@@ -210,7 +210,7 @@ class _NativeTrayController:
             return
         self._balloon_shown = True
         try:
-            self._notify_icon.BalloonTipTitle = "流水线协同 · 后台挂活中"
+            self._notify_icon.BalloonTipTitle = "mobirail · 后台挂活中"
             self._notify_icon.BalloonTipText = (
                 "点击关闭已自动隐藏到系统托盘（手机遥控与任务引擎持续在线）。\n"
                 "单击/双击托盘图标或点击任务栏图标可随时打开，右键托盘可彻底退出。"
@@ -346,7 +346,7 @@ def _launch_native_window(url: str, *, app_ref: Any = None) -> bool:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="流水线协同原生桌面启动器")
+    parser = argparse.ArgumentParser(description="mobirail 原生桌面启动器")
     parser.add_argument(
         "--no-browser",
         action="store_true",
@@ -388,7 +388,7 @@ def main(argv: list[str] | None = None) -> None:
         from app.main import app
 
         print("=" * 60)
-        print("  流水线协同 v1.0.0（正式第一版）")
+        print("  mobirail v1.0.0（正式第一版）")
         print("=" * 60)
         print(f"  访问地址 : {url}")
         print(f"  数据目录 : {DATA_DIR}")

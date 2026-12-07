@@ -47,7 +47,7 @@ def create_app(
             application.state.power_guard.release_all()
 
     app = FastAPI(
-        title="流水线协同",
+        title="mobirail",
         version="1.0.0",
         docs_url=None,
         redoc_url=None,

@@ -1,11 +1,11 @@
-; Inno Setup 安装向导脚本：流水线协同（Windows 免环境原生桌面安装版）
-; 使用方法：先运行 python build/build_windows.py 生成 dist\LocalAgentOrchestrator\，再用 Inno Setup 编译本脚本。
+; Inno Setup 安装向导脚本：mobirail（Windows 免环境原生桌面安装版）
+; 使用方法：先运行 python build/build_windows.py 生成 dist\mobirail\，再用 Inno Setup 编译本脚本。
 
-#define MyAppName "流水线协同"
-#define MyAppEnName "LocalAgentOrchestrator"
+#define MyAppName "mobirail"
+#define MyAppEnName "mobirail"
 #define MyAppVersion "1.0.0"
-#define MyAppPublisher "流水线协同"
-#define MyAppExeName "LocalAgentOrchestrator.exe"
+#define MyAppPublisher "mobirail"
+#define MyAppExeName "mobirail.exe"
 
 [Setup]
 AppId={{8F6A3C2E-7D4B-4E91-9A12-34B8D7E5C109}
@@ -19,7 +19,7 @@ AllowNoIcons=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\dist\installer
-OutputBaseFilename=LocalAgentOrchestrator-Setup-v{#MyAppVersion}
+OutputBaseFilename=mobirail-Setup-v{#MyAppVersion}
 SetupIconFile=..\assets\app_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/normal
@@ -37,10 +37,10 @@ Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescripti
 Source: "..\dist\{#MyAppEnName}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "LocalAgentOrchestrator.PipelineCollab.Desktop"
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "LocalAgentOrchestrator.PipelineCollab.Desktop"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "MobiRail.Desktop.App"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "MobiRail.Desktop.App"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; AppUserModelID: "LocalAgentOrchestrator.PipelineCollab.Desktop"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; AppUserModelID: "MobiRail.Desktop.App"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent

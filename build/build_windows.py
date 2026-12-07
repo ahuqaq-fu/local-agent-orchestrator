@@ -8,12 +8,12 @@ import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DIST_APP_DIR = PROJECT_ROOT / "dist" / "LocalAgentOrchestrator"
+DIST_APP_DIR = PROJECT_ROOT / "dist" / "mobirail"
 BUILD_WORK_DIR = PROJECT_ROOT / "build" / "pyinstaller_work"
 SPEC_DIR = PROJECT_ROOT / "build"
 
 REQUIRED_BUNDLE_FILES = (
-    "LocalAgentOrchestrator.exe",
+    "mobirail.exe",
     "assets/app_icon.ico",
     "frontend/index.html",
     "frontend/style.css",
@@ -72,7 +72,7 @@ def build_onedir() -> Path:
         "--windowed",
         "--noconsole",  # 彻底关闭黑色命令行窗口，使用原生桌面 GUI 窗口运行
         "--name",
-        "LocalAgentOrchestrator",
+        "mobirail",
         *(["--icon", str(icon_file)] if icon_file.exists() else []),
         "--distpath",
         str(PROJECT_ROOT / "dist"),

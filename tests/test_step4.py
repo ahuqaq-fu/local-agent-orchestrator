@@ -331,7 +331,7 @@ class Step4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"--onedir"', build_py)
         self.assertNotIn('"--onefile"', build_py)
         iss = (PROJECT_ROOT / "build" / "installer.iss").read_text(encoding="utf-8")
-        self.assertIn("LocalAgentOrchestrator.exe", iss)
+        self.assertIn("mobirail.exe", iss)
 
 
 if __name__ == "__main__":

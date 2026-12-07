@@ -119,7 +119,7 @@ async def quit_desktop_app(request: Request) -> dict[str, Any]:
     if callable(cb):
         loop = asyncio.get_running_loop()
         loop.call_later(0.15, cb)
-        return {"ok": True, "message": "正在彻底退出流水线协同..."}
+        return {"ok": True, "message": "正在彻底退出 mobirail..."}
     return {"ok": True, "message": "当前以非原生桌面窗口模式运行"}
 
 
