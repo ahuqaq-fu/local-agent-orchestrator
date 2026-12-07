@@ -72,6 +72,11 @@ CREATE TABLE IF NOT EXISTS ntfy_cmd_history (
     action TEXT NOT NULL,
     executed_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -139,6 +144,32 @@ class Database:
                 conn.execute(
                     "ALTER TABLE workflow_slots ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0;"
                 )
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES ('view_mode', 'pipeline');"
+            )
+
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?;",
+                (key,),
+            ).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                """,
+                (key, str(value)),
+            )
+
+    def get_all_settings(self) -> dict[str, str]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT key, value FROM settings ORDER BY key ASC;").fetchall()
+            return {str(r["key"]): str(r["value"]) for r in rows}
 
     def get_journal_mode(self) -> str:
         with self.connect() as conn:

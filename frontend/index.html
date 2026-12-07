@@ -41,6 +41,17 @@
       </div>
 
       <div class="topbar-actions">
+        <button
+          type="button"
+          class="btn-view-switch"
+          id="quickViewToggleBtn"
+          title="快捷切换视图（快捷键 Ctrl + Shift + D）"
+        >
+          <span class="view-switch-dot"></span>
+          <span id="quickViewToggleText">流水线视图</span>
+          <span class="view-switch-kbd">Ctrl+Shift+D</span>
+        </button>
+        <button type="button" class="btn btn-soft btn-sm" id="openSettingsBtn">设置</button>
         <button type="button" class="btn-remote-pill" id="openMobileRemoteBtn">
           <span class="remote-dot"></span>
           <span>手机扫码遥控</span>
@@ -48,8 +59,105 @@
       </div>
     </header>
 
-    <!-- 四区工作台网格 -->
-    <main class="bento-grid">
+    <!-- 视图一：流水线视图（日常清晰版，去技术黑话） -->
+    <section id="pipelineView" class="pipeline-view" aria-label="流水线视图">
+      <!-- 顶部全局进度条 -->
+      <div class="pl-progress-card">
+        <div class="pl-progress-top">
+          <div class="pl-progress-title-wrap">
+            <span class="pl-role-chip">任务总管</span>
+            <h2 class="pl-progress-title" id="plProgressHeadline">当前进度 0/3：等待拆解</h2>
+          </div>
+          <div class="pl-progress-actions">
+            <span class="pl-status-pill" id="plStatusPill">等待拆解</span>
+            <button type="button" class="btn btn-soft btn-sm" id="plOpenAddToolBtn">+ 接入新工具</button>
+            <button type="button" class="btn btn-soft btn-sm" id="plManageStepsBtn">调整步骤</button>
+          </div>
+        </div>
+
+        <div class="pl-progress-track" aria-hidden="true">
+          <div class="pl-progress-fill" id="plProgressFill" style="width: 0%"></div>
+        </div>
+
+        <!-- 异常或质检拦截人话提示条 -->
+        <div id="plNoticeBanner" class="pl-notice-banner hidden" role="status"></div>
+
+        <!-- 精简派活输入区 -->
+        <div class="pl-dispatch-row">
+          <input
+            type="text"
+            id="plPromptInput"
+            class="pl-dispatch-input"
+            placeholder="告诉任务总管你想做什么？例如：帮我策划一份 3 天杭州周末游攻略并整理成清单"
+          />
+          <input
+            type="text"
+            id="plExtraInput"
+            class="pl-dispatch-extra"
+            placeholder="补充要求（可选）"
+          />
+          <button type="button" class="btn-pl-dispatch" id="plDispatchBtn">一键派活</button>
+          <button type="button" class="btn-pl-approve hidden" id="plApproveBtn">拍板放行</button>
+          <button type="button" class="btn-pl-reject hidden" id="plRejectBtn">打回返工</button>
+          <button type="button" class="btn-pl-retry hidden" id="plRetryBtn">重跑这一步</button>
+          <button type="button" class="btn-pl-stop hidden" id="plStopBtn">紧急停止</button>
+        </div>
+      </div>
+
+      <!-- 动态串联接力车道 -->
+      <div class="pl-lane-card">
+        <div class="pl-lane-head">
+          <div>
+            <h3 class="card-title">流水线接力车道</h3>
+            <p class="card-sub">按顺序依次接力完成，每张卡片仅展示该阶段精简成果摘要</p>
+          </div>
+          <span class="hint-text" id="plStepSummaryHint">共 0 个接力步骤</span>
+        </div>
+        <div id="plRelayLane" class="pl-relay-lane"></div>
+      </div>
+
+      <!-- 最终成果交付卡片（交付物优先预览） -->
+      <div class="pl-deliverable-card">
+        <div class="card-head" style="margin-bottom:10px">
+          <div>
+            <h3 class="card-title">最终成果预览</h3>
+            <p class="card-sub">验收无误后可直接复制或完工存档</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn btn-soft btn-sm" id="plCopyDeliverableBtn">复制成果</button>
+            <button type="button" class="btn btn-primary btn-sm hidden" id="plArchiveBtn">完工存档</button>
+          </div>
+        </div>
+        <div id="plDeliverableMarkdown" class="pl-md-preview">派发任务后，最终成果会以清晰排版展示在这里。</div>
+      </div>
+
+      <!-- 默认折叠的底层黑匣子抽屉 -->
+      <details id="blackboxDrawer" class="blackbox-drawer">
+        <summary class="blackbox-summary">
+          <span>查看底层日志与原始协议（工序交接单 JSON）</span>
+          <span class="hint-text">默认折叠 · 排查拦截或异常时展开</span>
+        </summary>
+        <div class="blackbox-body">
+          <div class="blackbox-toolbar">
+            <span class="hint-text" id="plBlackboxMeta">暂无通信记录</span>
+            <button type="button" class="btn btn-soft btn-xs" id="plJumpDevBtn">切换到开发者看板深度排查 →</button>
+          </div>
+          <div class="blackbox-split">
+            <div>
+              <div class="pane-label">原始 JSON 通信信封（Envelope）</div>
+              <pre id="plRawEnvelope" class="blackbox-code">{}</pre>
+            </div>
+            <div>
+              <div class="pane-label">底层执行流水日志</div>
+              <pre id="plRawLogs" class="blackbox-code">[]</pre>
+            </div>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- 视图二：开发者看板（完整保留原有 Bento Grid 监控看板与全部技术字段） -->
+    <main id="developerView" class="bento-grid hidden" aria-label="开发者看板">
       <!-- 左栏：开始新任务 + 我的工具箱 -->
       <div class="bento-col-left">
         <!-- Zone 1：开始新任务 -->
@@ -200,13 +308,51 @@
             </div>
 
             <div class="live-pane live-pane-output">
-              <div class="pane-label">最终结果</div>
+              <div class="pane-label">最终结果与原始协议（开发者调试）</div>
               <pre id="liveTaskDeliverable" class="deliverable-box">任务完成后，结果会显示在这里。</pre>
+              <details class="dev-envelope-box">
+                <summary>原始 JSON 信封 / version / author / lock_state</summary>
+                <pre id="devRawEnvelope" class="blackbox-code">{}</pre>
+              </details>
             </div>
           </div>
         </section>
       </div>
     </main>
+  </div>
+
+  <!-- 弹窗 0：系统设置（界面视图模式持久化切换） -->
+  <div class="modal-backdrop hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal-card modal-compact" style="max-width:520px">
+      <div class="modal-head">
+        <div>
+          <h3 id="settingsModalTitle">设置</h3>
+          <p class="modal-sub">配置会立即保存到本机数据库，刷新或重启后自动保持。</p>
+        </div>
+        <button type="button" class="btn-icon-close" id="closeSettingsBtn" aria-label="关闭">×</button>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-label">界面视图模式</div>
+        <div class="view-mode-radios" role="radiogroup" aria-label="界面视图模式">
+          <label class="mode-radio-card" id="radioCardPipeline">
+            <input type="radio" name="view_mode" value="pipeline" checked />
+            <div>
+              <div class="mode-radio-title">流水线视图（日常清晰版）</div>
+              <div class="mode-radio-desc">去技术黑话大白话文案 · 动态接力车道 · 成果摘要优先 · 底层日志默认折叠</div>
+            </div>
+          </label>
+          <label class="mode-radio-card" id="radioCardDeveloper">
+            <input type="radio" name="view_mode" value="developer" />
+            <div>
+              <div class="mode-radio-title">开发者看板（完整调试版）</div>
+              <div class="mode-radio-desc">完整四区 Bento 排班画布 · 原始 JSON 信封 · 状态枚举 · version 乐观锁与耗时日志</div>
+            </div>
+          </label>
+        </div>
+        <p class="hint-text" style="margin-top:8px">提示：任意界面下均可随时按 <strong>Ctrl + Shift + D</strong> 或点击右上角切换胶囊一键切换。</p>
+      </div>
+    </div>
   </div>
 
   <!-- 弹窗 1：全模型一键发现与批量接入中心 -->
@@ -526,6 +672,7 @@
   <!-- 轻提示 -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
+  <script src="/static/copy_mapping.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

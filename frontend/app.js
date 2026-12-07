@@ -22,6 +22,7 @@
 
   const state = {
     token: "",
+    viewMode: "pipeline",
     categories: [],
     presets: [],
     activeCategory: "global",
@@ -36,12 +37,21 @@
     skills: [],
     activeTaskId: null,
     activeTaskStatus: "idle",
+    activeTaskData: null,
     latestDeliverable: "",
     taskPollTimer: null,
     ntfyPairing: null,
     ntfyPollTimer: null,
     pendingDeleteId: null,
     dragPayload: null,
+  };
+
+  const CM = window.COPY_MAPPING || {
+    ROLE_SUBTITLES: { orchestrator: "任务总管" },
+    ACTION_LABELS: { dispatch: "一键派活", approve: "拍板放行", reject: "打回返工", retry: "重跑这一步", archive: "完工存档", envelope: "工序交接单" },
+    resolveNodeRole: (slot) => ({ title: (slot && slot.role_name) || "执行步骤", subtitle: "现场施工员（自动执行）", badge: "施工" }),
+    mapStatus: (s) => String(s || "等待拆解"),
+    humanizeError: (t) => String(t || ""),
   };
 
   const $ = (id) => document.getElementById(id);
@@ -882,6 +892,7 @@
       : state.allAgents.filter((a) => (a.capabilities || []).includes(state.filterCap));
     renderAgents();
     renderSlots();
+    renderPipelineView();
   }
 
   function renderSlots() {
@@ -1206,12 +1217,20 @@
           body: JSON.stringify({
             prompt,
             flow_id: "default",
-            user_input: $("taskExtraInput").value.trim(),
+            extra_input: $("taskExtraInput").value.trim(),
           }),
         });
         state.activeTaskId = res.task_id;
+        $("plPromptInput").value = prompt;
+        $("plExtraInput").value = $("taskExtraInput").value.trim();
         updateHeroStatus("running");
-        showToast(`任务 ${res.task_id} 已开始运行`, "success", 2800);
+        showToast(
+          state.viewMode === "pipeline"
+            ? "任务总管已一键派活，正在依次接力施工"
+            : `任务 ${res.task_id} 已开始运行 (v${res.version})`,
+          "success",
+          2800
+        );
         startTaskPolling(res.task_id);
       } catch (err) {
         showToast(err.message, "error");
@@ -1302,21 +1321,32 @@
     const poll = async () => {
       try {
         const data = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`);
-        const statusMap = {
-          queued: "准备中",
-          running: "运行中",
-          waiting_approval: "等待手机确认",
-          completed: "已完成",
-          stopped: "已停止",
-          failed: "执行失败",
-        };
-        $("liveTaskBadge").textContent = `${taskId} · ${statusMap[data.status] || data.status}`;
+        state.activeTaskData = data;
+        $("liveTaskBadge").textContent = `${taskId} · status=${data.status} · v${data.version} · lock=${data.lock_state}${data.author_agent ? ` · author=${data.author_agent}` : ""}`;
         updateHeroStatus(data.status);
         renderTimeline(data.logs || []);
 
         const output = data.deliverable || data.summary || "正在生成结果...";
         state.latestDeliverable = data.deliverable || "";
         $("liveTaskDeliverable").textContent = output;
+        const devEnvEl = $("devRawEnvelope");
+        if (devEnvEl) {
+          devEnvEl.textContent = JSON.stringify(
+            {
+              task_id: data.task_id,
+              status: data.status,
+              version: data.version,
+              lock_state: data.lock_state,
+              author_agent: data.author_agent,
+              current_slot_id: data.current_slot_id,
+              envelope: data.envelope || {},
+            },
+            null,
+            2
+          );
+        }
+
+        renderPipelineView();
 
         if (["completed", "stopped", "failed"].includes(data.status)) {
           clearInterval(state.taskPollTimer);
@@ -1329,6 +1359,402 @@
     };
     poll();
     state.taskPollTimer = setInterval(poll, 1100);
+  }
+
+  // -------- 离线轻量 Markdown 渲染器（零外部依赖） --------
+  function renderSimpleMarkdown(rawText) {
+    const src = String(rawText || "").trim();
+    if (!src) return "";
+    const lines = src.split(/\r?\n/);
+    const out = [];
+    let inList = false;
+    let inCode = false;
+    let codeBuf = [];
+
+    const inlineFmt = (line) =>
+      escHtml(line)
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (line.startsWith("```")) {
+        if (inList) {
+          out.push("</ul>");
+          inList = false;
+        }
+        if (inCode) {
+          out.push(`<pre><code>${escHtml(codeBuf.join("\n"))}</code></pre>`);
+          codeBuf = [];
+          inCode = false;
+        } else {
+          inCode = true;
+        }
+        continue;
+      }
+      if (inCode) {
+        codeBuf.push(rawLine);
+        continue;
+      }
+      if (!line.trim()) {
+        if (inList) {
+          out.push("</ul>");
+          inList = false;
+        }
+        continue;
+      }
+      if (/^#{1,3}\s+/.test(line)) {
+        if (inList) {
+          out.push("</ul>");
+          inList = false;
+        }
+        const level = line.match(/^(#{1,3})/)[1].length;
+        out.push(`<h${level}>${inlineFmt(line.replace(/^#{1,3}\s+/, ""))}</h${level}>`);
+        continue;
+      }
+      if (/^[-*•]\s+/.test(line)) {
+        if (!inList) {
+          out.push("<ul>");
+          inList = true;
+        }
+        out.push(`<li>${inlineFmt(line.replace(/^[-*•]\s+/, ""))}</li>`);
+        continue;
+      }
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+      out.push(`<p>${inlineFmt(line)}</p>`);
+    }
+    if (inList) out.push("</ul>");
+    if (inCode) out.push(`<pre><code>${escHtml(codeBuf.join("\n"))}</code></pre>`);
+    return out.join("");
+  }
+
+  // -------- 双视图模式持久化与流水线视图渲染 --------
+  function applyViewMode(mode) {
+    const resolved = mode === "developer" ? "developer" : "pipeline";
+    state.viewMode = resolved;
+    const isDev = resolved === "developer";
+
+    $("pipelineView").classList.toggle("hidden", isDev);
+    $("developerView").classList.toggle("hidden", !isDev);
+    $("filterPills").classList.toggle("hidden", !isDev);
+
+    const toggleBtn = $("quickViewToggleBtn");
+    toggleBtn.classList.toggle("is-developer", isDev);
+    $("quickViewToggleText").textContent = isDev ? "开发者看板" : "流水线视图";
+
+    document.querySelectorAll('input[name="view_mode"]').forEach((r) => {
+      r.checked = r.value === resolved;
+    });
+    $("radioCardPipeline").classList.toggle("active", !isDev);
+    $("radioCardDeveloper").classList.toggle("active", isDev);
+
+    if (!isDev) {
+      renderPipelineView();
+    }
+  }
+
+  async function persistViewMode(mode, silent = false) {
+    const resolved = mode === "developer" ? "developer" : "pipeline";
+    applyViewMode(resolved);
+    try {
+      await apiFetch("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({ view_mode: resolved }),
+      });
+      if (!silent) {
+        showToast(
+          resolved === "developer"
+            ? "已切换至「开发者看板（完整调试版）」"
+            : "已切换至「流水线视图（日常清晰版）」",
+          "info",
+          2400
+        );
+      }
+    } catch (err) {
+      showToast(`保存视图模式失败：${err.message}`, "error");
+    }
+  }
+
+  async function loadSettings() {
+    try {
+      const cfg = await apiFetch("/api/settings");
+      applyViewMode(cfg.view_mode || "pipeline");
+    } catch {
+      applyViewMode("pipeline");
+    }
+  }
+
+  function renderPipelineView() {
+    const slots = state.slots || [];
+    const total = slots.length || 1;
+    const task = state.activeTaskData;
+    const rawStatus = task ? String(task.status || "IDLE") : "IDLE";
+    const upperStatus = rawStatus.toUpperCase();
+    const stepResults = (task && Array.isArray(task.step_results)) ? task.step_results : [];
+    const logs = (task && Array.isArray(task.logs)) ? task.logs : [];
+
+    // 计算当前阶段与完成度
+    const resultBySlot = new Map();
+    for (const sr of stepResults) {
+      if (sr && sr.slot_id) resultBySlot.set(sr.slot_id, sr);
+    }
+
+    let currentIdx = -1;
+    if (task && task.current_slot_id) {
+      currentIdx = slots.findIndex((s) => s.slot_id === task.current_slot_id);
+    }
+    const completedCount =
+      upperStatus === "COMPLETED"
+        ? total
+        : slots.filter((s, idx) => {
+            if (resultBySlot.has(s.slot_id) && idx !== currentIdx) return true;
+            return currentIdx > 0 && idx < currentIdx;
+          }).length;
+
+    const currentStepNum =
+      upperStatus === "COMPLETED"
+        ? total
+        : currentIdx >= 0
+          ? currentIdx + 1
+          : Math.min(total, completedCount);
+
+    const activeSlot = currentIdx >= 0 ? slots[currentIdx] : slots[0];
+    const activeAgent = activeSlot && activeSlot.bound_agent_id
+      ? state.allAgents.find((a) => a.agent_id === activeSlot.bound_agent_id)
+      : null;
+    const activeRole = CM.resolveNodeRole(activeSlot, activeAgent);
+
+    let mappedStatusText = CM.mapStatus(rawStatus);
+    if (upperStatus === "RUNNING" && activeRole.key === "dsh_inspector") {
+      mappedStatusText = CM.mapStatus("DSH_CHECKING");
+    }
+
+    // 顶部全局进度条与状态徽章
+    if (!task) {
+      $("plProgressHeadline").textContent = `当前进度 0/${total}：${CM.mapStatus("IDLE")}（输入需求即可一键派活）`;
+    } else if (upperStatus === "COMPLETED") {
+      $("plProgressHeadline").textContent = `当前进度 ${total}/${total}：${CM.mapStatus("COMPLETED")}`;
+    } else {
+      $("plProgressHeadline").textContent = `当前进度 ${currentStepNum}/${total}：${activeRole.title} · ${mappedStatusText}`;
+    }
+
+    const pct = upperStatus === "COMPLETED"
+      ? 100
+      : task
+        ? Math.min(95, Math.max(8, Math.round(((completedCount + (upperStatus === "RUNNING" ? 0.5 : 0.25)) / total) * 100)))
+        : 0;
+    $("plProgressFill").style.width = `${pct}%`;
+
+    const statusPill = $("plStatusPill");
+    statusPill.textContent = mappedStatusText;
+    statusPill.className = "pl-status-pill";
+    if (["RUNNING", "QUEUED"].includes(upperStatus)) statusPill.classList.add("is-running");
+    else if (upperStatus === "WAITING_APPROVAL") statusPill.classList.add("is-waiting");
+    else if (upperStatus === "COMPLETED") statusPill.classList.add("is-done");
+    else if (["FAILED", "STOPPED"].includes(upperStatus)) statusPill.classList.add("is-error");
+
+    // 异常/质检拦截/额度切换人话提示条
+    const noticeBox = $("plNoticeBanner");
+    const lastAlertLog = [...logs]
+      .reverse()
+      .find((l) => /fail|error|revise|cooldown|fallback|stop|reject|schema|author|version|429|顶班|拦截|打回/i.test(`${l.status} ${l.summary}`));
+    if (lastAlertLog && upperStatus !== "COMPLETED") {
+      const friendly = CM.humanizeError(lastAlertLog.summary || lastAlertLog.status);
+      noticeBox.textContent = `流程提示：${friendly}`;
+      noticeBox.classList.remove("hidden");
+    } else {
+      noticeBox.classList.add("hidden");
+    }
+
+    // 按钮显隐联动
+    const isRunning = ["QUEUED", "RUNNING", "WAITING_APPROVAL"].includes(upperStatus);
+    $("plDispatchBtn").disabled = isRunning;
+    $("plStopBtn").classList.toggle("hidden", !isRunning);
+    $("plApproveBtn").classList.toggle("hidden", upperStatus !== "WAITING_APPROVAL");
+    $("plRejectBtn").classList.toggle("hidden", upperStatus !== "WAITING_APPROVAL");
+    $("plRetryBtn").classList.toggle("hidden", !["FAILED", "STOPPED"].includes(upperStatus));
+    $("plArchiveBtn").classList.toggle("hidden", upperStatus !== "COMPLETED");
+
+    // 动态串联接力车道渲染
+    $("plStepSummaryHint").textContent = `共 ${slots.length} 个接力步骤`;
+    const lane = $("plRelayLane");
+    if (!slots.length) {
+      lane.innerHTML = `<div class="scan-empty" style="width:100%">暂无流水线步骤，点击右上角「调整步骤」添加。</div>`;
+    } else {
+      const parts = [];
+      slots.forEach((slot, idx) => {
+        const boundAgent = slot.bound_agent_id
+          ? state.allAgents.find((a) => a.agent_id === slot.bound_agent_id)
+          : null;
+        const roleInfo = CM.resolveNodeRole(slot, boundAgent);
+        const sr = resultBySlot.get(slot.slot_id);
+
+        let cardCls = "is-pending";
+        let stateLabel = "等待上一棒交卷";
+        if (upperStatus === "COMPLETED" || (sr && idx !== currentIdx && (currentIdx < 0 || idx < currentIdx))) {
+          cardCls = "is-done";
+          stateLabel = "已交卷";
+        } else if (task && idx === currentIdx) {
+          if (upperStatus === "WAITING_APPROVAL") {
+            cardCls = "is-waiting";
+            stateLabel = CM.mapStatus("WAIT_HUMAN");
+          } else if (upperStatus === "FAILED") {
+            cardCls = "is-rejected";
+            stateLabel = CM.mapStatus("REJECTED_BY_DSH");
+          } else if (upperStatus === "RUNNING" || upperStatus === "QUEUED") {
+            cardCls = "is-active";
+            stateLabel = roleInfo.key === "dsh_inspector" ? CM.mapStatus("DSH_CHECKING") : CM.mapStatus("RUNNING");
+          } else if (upperStatus === "STOPPED") {
+            cardCls = "is-rejected";
+            stateLabel = CM.mapStatus("STOPPED");
+          }
+        }
+
+        // 仅展示精简 Markdown 成果摘要，隐藏原始 JSON / 耗时 / Token
+        let summaryMd = "";
+        if (sr && (sr.summary || sr.deliverable)) {
+          summaryMd = renderSimpleMarkdown(sr.summary || String(sr.deliverable || "").slice(0, 260));
+        } else if (cardCls === "is-active") {
+          summaryMd = `<p>${escHtml(roleInfo.subtitle)} 正在处理中，请稍候...</p>`;
+        } else if (cardCls === "is-waiting") {
+          summaryMd = renderSimpleMarkdown((task && task.summary) || "本阶段已提交成果，等待你拍板放行进入下一棒。");
+        } else if (cardCls === "is-done") {
+          summaryMd = `<p>本阶段已顺利交卷，已自动传递工序交接单至下一棒。</p>`;
+        } else {
+          summaryMd = `<p>等待上一棒交卷后自动接力启动。</p>`;
+        }
+
+        parts.push(`
+          <article class="pl-node-card ${cardCls}">
+            <div class="pl-node-top">
+              <span class="pl-node-step">第 ${idx + 1} 棒</span>
+              <span class="pl-node-state">${escHtml(stateLabel)}</span>
+            </div>
+            <div class="pl-node-role">${escHtml(roleInfo.title)}</div>
+            <div class="pl-node-subtitle">${escHtml(roleInfo.subtitle)}</div>
+            <div class="pl-node-summary">${summaryMd}</div>
+          </article>
+        `);
+
+        if (idx < slots.length - 1) {
+          const arrowCls =
+            cardCls === "is-done"
+              ? "is-done"
+              : cardCls === "is-active" || cardCls === "is-waiting"
+                ? "is-flowing"
+                : "";
+          parts.push(`<div class="pl-arrow-connector ${arrowCls}" aria-hidden="true">→</div>`);
+        }
+      });
+      lane.innerHTML = parts.join("");
+    }
+
+    // 交付物优先 Markdown 预览
+    const delivEl = $("plDeliverableMarkdown");
+    if (task && (task.deliverable || task.summary)) {
+      delivEl.innerHTML = renderSimpleMarkdown(task.deliverable || task.summary);
+    } else {
+      delivEl.innerHTML = `<p>派发任务后，最终成果会以清晰排版展示在这里。</p>`;
+    }
+
+    // 折叠式黑匣子抽屉（原始 JSON 通信信封与底层日志）
+    if (task) {
+      $("plBlackboxMeta").textContent = `task_id=${task.task_id} · status=${task.status} · version=v${task.version} · lock=${task.lock_state}`;
+      $("plRawEnvelope").textContent = JSON.stringify(task.envelope || {}, null, 2);
+      $("plRawLogs").textContent = JSON.stringify(logs, null, 2);
+    } else {
+      $("plBlackboxMeta").textContent = "暂无通信记录（派发任务后可在此查看原始工序交接单 JSON）";
+      $("plRawEnvelope").textContent = "{}";
+      $("plRawLogs").textContent = "[]";
+    }
+  }
+
+  function initViewModeAndSettings() {
+    // 顶部低调快捷切换胶囊
+    $("quickViewToggleBtn").addEventListener("click", () => {
+      const next = state.viewMode === "pipeline" ? "developer" : "pipeline";
+      persistViewMode(next);
+    });
+
+    // 快捷键 Ctrl + Shift + D 一键切换双视图
+    document.addEventListener("keydown", (e) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        const next = state.viewMode === "pipeline" ? "developer" : "pipeline";
+        persistViewMode(next);
+      }
+    });
+
+    // 设置面板弹窗
+    const openSettings = () => $("settingsModal").classList.remove("hidden");
+    const closeSettings = () => $("settingsModal").classList.add("hidden");
+    $("openSettingsBtn").addEventListener("click", openSettings);
+    $("closeSettingsBtn").addEventListener("click", closeSettings);
+    $("settingsModal").addEventListener("click", (e) => {
+      if (e.target === $("settingsModal")) closeSettings();
+    });
+
+    document.querySelectorAll('input[name="view_mode"]').forEach((radio) => {
+      radio.addEventListener("change", () => {
+        if (radio.checked) {
+          persistViewMode(radio.value);
+        }
+      });
+    });
+
+    // 流水线视图快捷按钮
+    $("plOpenAddToolBtn").addEventListener("click", () => {
+      $("addToolModal").classList.remove("hidden");
+      switchAddToolTab("local");
+    });
+
+    $("plManageStepsBtn").addEventListener("click", () => {
+      persistViewMode("developer");
+    });
+
+    $("plJumpDevBtn").addEventListener("click", () => {
+      persistViewMode("developer");
+    });
+
+    $("plDispatchBtn").addEventListener("click", () => {
+      const prompt = $("plPromptInput").value.trim();
+      if (!prompt) {
+        showToast("请先告诉任务总管你想做什么", "error");
+        $("plPromptInput").focus();
+        return;
+      }
+      $("taskPromptInput").value = prompt;
+      $("taskExtraInput").value = $("plExtraInput").value.trim();
+      $("runTaskBtn").click();
+    });
+
+    $("plApproveBtn").addEventListener("click", () => $("approveTaskBtn").click());
+    $("plStopBtn").addEventListener("click", () => $("forceStopTaskBtn").click());
+    $("plCopyDeliverableBtn").addEventListener("click", () => $("copyDeliverableBtn").click());
+
+    $("plRejectBtn").addEventListener("click", async () => {
+      if (!state.activeTaskId) return;
+      $("forceStopTaskBtn").click();
+      showToast("已打回返工，可微调需求后点击「重跑这一步」", "info", 3600);
+    });
+
+    $("plRetryBtn").addEventListener("click", () => {
+      const prompt = $("plPromptInput").value.trim() || (state.activeTaskData && state.activeTaskData.original_prompt) || "";
+      if (!prompt) {
+        showToast("请先输入任务内容", "error");
+        return;
+      }
+      $("plPromptInput").value = prompt;
+      $("taskPromptInput").value = prompt;
+      $("runTaskBtn").click();
+    });
+
+    $("plArchiveBtn").addEventListener("click", () => {
+      showToast("已完工存档！进度看板已自动写入本机数据目录", "success", 3200);
+    });
   }
 
   // -------- 手机扫码遥控 --------
@@ -1477,9 +1903,10 @@
     initConfirmModal();
     initWorkbench();
     initMobileRemoteModal();
+    initViewModeAndSettings();
 
     try {
-      await Promise.all([loadPresets(), loadWorkbenchData()]);
+      await Promise.all([loadSettings(), loadPresets(), loadWorkbenchData()]);
     } catch (err) {
       showToast(`加载数据失败：${err.message}`, "error", 5000);
     }

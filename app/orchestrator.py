@@ -783,6 +783,7 @@ class WorkflowOrchestrator:
             "revisions_used": int(env.get("revisions_used") or 0),
             "step_results": list(env.get("step_results") or []),
             "logs": logs,
+            "envelope": env,
             "updated_at": row["updated_at"],
         }
 

@@ -17,6 +17,7 @@ REQUIRED_BUNDLE_FILES = (
     "assets/app_icon.ico",
     "frontend/index.html",
     "frontend/style.css",
+    "frontend/copy_mapping.js",
     "frontend/app.js",
     "frontend/app_icon.png",
     "skills_builtin/01_planner.md",

@@ -222,6 +222,7 @@ class TaskDetailResponse(BaseModel):
     revisions_used: int = 0
     step_results: list[dict[str, Any]] = Field(default_factory=list)
     logs: list[ExecutionLogResponse] = Field(default_factory=list)
+    envelope: dict[str, Any] = Field(default_factory=dict)
     updated_at: str
 
 
@@ -254,3 +255,16 @@ class FetchModelsResponse(BaseModel):
     models: list[str] = Field(default_factory=list)
     count: int = 0
     message: str = ""
+
+
+ViewMode = Literal["pipeline", "developer"]
+
+
+class SettingsUpdateRequest(BaseModel):
+    view_mode: ViewMode = Field(..., description="界面视图模式：pipeline（流水线视图）或 developer（开发者看板）")
+
+
+class SettingsResponse(BaseModel):
+    ok: bool = True
+    view_mode: ViewMode = "pipeline"
+    settings: dict[str, str] = Field(default_factory=dict)

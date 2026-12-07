@@ -1,0 +1,124 @@
+"""第 6 步自动化验收测试：双视图持久化设置、流水线视图结构与大白话文案映射字典。"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import httpx
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from app.config import FRONTEND_DIR
+from app.main import create_app
+
+
+class Step6DualViewAndSettingsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="lao_step6_"))
+        self.data_dir = self.tmp_dir / "data"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    async def _get_token(self, client: httpx.AsyncClient) -> str:
+        r = await client.get("/")
+        self.assertEqual(r.status_code, 200)
+        m = re.search(r'<meta\s+name="dsh-token"\s+content="([^"]+)"', r.text)
+        self.assertIsNotNone(m)
+        return m.group(1)
+
+    async def test_1_settings_table_default_and_persistence(self) -> None:
+        """验证 settings 表自动创建、默认 view_mode='pipeline'、合法性校验与重启持久化。"""
+        app1 = create_app(data_dir=self.data_dir, force_fallback_vault=True)
+        self.assertIn("settings", set(app1.state.db.list_tables()))
+
+        transport1 = httpx.ASGITransport(app=app1)
+        async with httpx.AsyncClient(transport=transport1, base_url="http://127.0.0.1:12450") as client:
+            # 未携带令牌应被安全门禁拦截
+            r_unauth = await client.get("/api/settings")
+            self.assertEqual(r_unauth.status_code, 401)
+
+            token = await self._get_token(client)
+            headers = {"X-DSH-Token": token}
+
+            r_get = await client.get("/api/settings", headers=headers)
+            self.assertEqual(r_get.status_code, 200)
+            self.assertEqual(r_get.json()["view_mode"], "pipeline")
+
+            # 非法值应拒绝
+            r_bad = await client.post("/api/settings", headers=headers, json={"view_mode": "hacker"})
+            self.assertEqual(r_bad.status_code, 422)
+
+            # 切换为 developer 并持久化
+            r_set = await client.post("/api/settings", headers=headers, json={"view_mode": "developer"})
+            self.assertEqual(r_set.status_code, 200)
+            self.assertEqual(r_set.json()["view_mode"], "developer")
+
+        # 模拟重启：全新应用实例读取同一 SQLite 文件，应保持 developer
+        app2 = create_app(data_dir=self.data_dir, force_fallback_vault=True)
+        transport2 = httpx.ASGITransport(app=app2)
+        async with httpx.AsyncClient(transport=transport2, base_url="http://127.0.0.1:12450") as client2:
+            token2 = await self._get_token(client2)
+            r_reload = await client2.get("/api/settings", headers={"X-DSH-Token": token2})
+            self.assertEqual(r_reload.status_code, 200)
+            self.assertEqual(r_reload.json()["view_mode"], "developer")
+
+    async def test_2_copy_mapping_and_dual_view_frontend(self) -> None:
+        """验证文案映射字典、双视图节点、折叠黑匣子抽屉、快捷键与零外网 CDN 红线。"""
+        html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+        cm = (FRONTEND_DIR / "copy_mapping.js").read_text(encoding="utf-8")
+        js = (FRONTEND_DIR / "app.js").read_text(encoding="utf-8")
+
+        # 必须同时保留流水线视图与开发者看板
+        self.assertIn('id="pipelineView"', html)
+        self.assertIn('id="developerView"', html)
+        self.assertIn('id="settingsModal"', html)
+        self.assertIn('id="blackboxDrawer"', html)
+        self.assertIn("查看底层日志与原始协议", html)
+        self.assertIn("流水线视图（日常清晰版）", html)
+        self.assertIn("开发者看板（完整调试版）", html)
+        self.assertIn("Ctrl+Shift+D", html)
+        self.assertNotRegex(html, r'(?:src|href)\s*=\s*["\']https?://')
+
+        # 核对全套大白话文案映射字典
+        required_phrases = [
+            "任务总管",
+            "方案规划师（agy · 拆解与终审）",
+            "现场施工员（自动执行）",
+            "质检监工（dsh · 仅核对标准，无修改权）",
+            "等待拆解",
+            "正在施工",
+            "质检监工核验中",
+            "质检拦截（已打回重写）",
+            "等待你拍板",
+            "已验收归档",
+            "额度已满（冷却中）",
+            "一键派活",
+            "拍板放行",
+            "打回返工",
+            "重跑这一步",
+            "完工存档",
+            "工序交接单",
+            "交接单格式不规范，质检已自动退回重填",
+            "权限拦截：该工具无权修改核心方案，已自动阻止",
+            "任务进度已更新，系统已自动同步最新状态",
+            "当前主力工具额度已满，正在为您自动切换备用工具",
+        ]
+        for phrase in required_phrases:
+            self.assertIn(phrase, cm, f"copy_mapping.js 缺少文案：{phrase}")
+
+        self.assertIn("/api/settings", js)
+        self.assertIn("等待上一棒交卷", js)
+        self.assertIn("已交卷", js)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
