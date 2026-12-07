@@ -133,9 +133,9 @@ class CliMcpAdapter(BaseAdapter):
                     message="选择的路径是文件夹而非可执行程序，请重新选择有效的程序或脚本文件",
                 )
 
-            raw_args = self.endpoint_config.get("args") or []
-            # 过滤掉执行期占位符，避免探测时把 {prompt} 当字面参数传给 --version
-            args = [str(a) for a in raw_args if str(a).strip() and "{prompt}" not in str(a) and "{system_prompt}" not in str(a)]
+            raw_args = [str(a).strip() for a in (self.endpoint_config.get("args") or []) if str(a).strip()]
+            has_prompt_placeholder = any(("{prompt}" in a or "{system_prompt}" in a) for a in raw_args)
+            args = [] if has_prompt_placeholder else raw_args
             suffix = resolved.suffix.lower()
 
             if suffix == ".py":
@@ -150,6 +150,21 @@ class CliMcpAdapter(BaseAdapter):
                         latency_ms=latency_ms,
                         message="Python 脚本存在语法错误，请检查脚本文件后再接入",
                         raw_preview=err or out,
+                    )
+
+            if has_prompt_placeholder and suffix != ".py":
+                # 含 {prompt} 运行参数的 CLI 工具（如 agy.exe / gemini），改用 --version 轻探测（零额度消耗）
+                argv = self._build_exec_argv(resolved, ["--version"])
+                code, out, err = await self._run_exec(argv, min(self.timeout_sec, 10.0))
+                latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+                if code == 0:
+                    ver = (out or err or "").splitlines()[0].strip() if (out or err) else ""
+                    ver_note = f" {ver}" if ver else ""
+                    return TestResult(
+                        ok=True,
+                        latency_ms=latency_ms,
+                        message=f"本地 CLI 探测通过（{resolved.name}{ver_note}，耗时 {latency_ms}ms）",
+                        raw_preview=out or err or resolved.name,
                     )
 
             if args:
