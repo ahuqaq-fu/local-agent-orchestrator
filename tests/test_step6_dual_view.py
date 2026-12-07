@@ -116,8 +116,80 @@ class Step6DualViewAndSettingsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(phrase, cm, f"copy_mapping.js 缺少文案：{phrase}")
 
         self.assertIn("/api/settings", js)
+        self.assertIn("/api/ntfy/pin", js)
         self.assertIn("等待上一棒交卷", js)
         self.assertIn("已交卷", js)
+
+    async def test_3_ntfy_remote_pin_text_dispatch_and_cmd_qr(self) -> None:
+        """验证 ntfy 远程安全 PIN 持久化、任意位置 PIN 校验剔除、| 分隔补充要求、去重与发令二维码合法性。"""
+        import base64
+        import xml.etree.ElementTree as ET
+
+        sent_pushes: list[dict[str, object]] = []
+
+        async def mock_sender(url: str, payload: dict[str, object]) -> dict[str, object]:
+            sent_pushes.append({"url": url, "payload": payload})
+            return {"ok": True, "status_code": 200}
+
+        app = create_app(
+            data_dir=self.data_dir,
+            force_fallback_vault=True,
+            ntfy_http_sender=mock_sender,
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:12450") as client:
+            token = await self._get_token(client)
+            headers = {"X-DSH-Token": token}
+
+            # 1. 默认 PIN 为 8848，且三张二维码均为合法 SVG XML
+            r_pair = await client.get("/api/ntfy/pairing", headers=headers)
+            self.assertEqual(r_pair.status_code, 200)
+            info = r_pair.json()
+            self.assertEqual(info["remote_pin"], "8848")
+            for k in ("https_qr", "deep_link_qr", "in_qr"):
+                raw = base64.b64decode(info[k].split(",", 1)[1])
+                root = ET.fromstring(raw)
+                self.assertTrue(root.tag.endswith("svg"))
+
+            # 2. PIN 少于 4 位应被拒绝
+            r_short = await client.put("/api/ntfy/pin", headers=headers, json={"pin": "123"})
+            self.assertEqual(r_short.status_code, 422)
+
+            # 3. 更新为自定义 PIN 9966
+            r_ok = await client.put("/api/ntfy/pin", headers=headers, json={"pin": "9966"})
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertEqual(r_ok.json()["remote_pin"], "9966")
+
+        ntfy = app.state.ntfy
+        # 4. 无 PIN 消息应被安全拦截
+        res_bad = await ntfy.process_incoming_command("陌生人乱发的一条消息", message_id="m001")
+        self.assertFalse(res_bad["accepted"])
+        self.assertEqual(res_bad["reason"], "invalid_pin")
+
+        # 5. 消息任意位置含 PIN + | 分隔补充要求 -> 正常派活并剔除 PIN
+        dispatched: list[tuple[str, str]] = []
+
+        async def capture_dispatch(prompt: str, extra: str) -> dict[str, object]:
+            dispatched.append((prompt, extra))
+            return {"ok": True, "task_id": "task_remote_01"}
+
+        ntfy.on_dispatch = capture_dispatch
+        res_good = await ntfy.process_incoming_command(
+            "帮我写一份杭州攻略 9966 | 预算2000以内，列清单",
+            message_id="m002",
+        )
+        self.assertTrue(res_good["accepted"])
+        self.assertEqual(res_good["action"], "dispatch")
+        self.assertEqual(dispatched, [("帮我写一份杭州攻略", "预算2000以内，列清单")])
+        self.assertTrue(len(sent_pushes) >= 1)
+
+        # 6. 同一 message_id 重复推送应被幂等拦截
+        res_dup = await ntfy.process_incoming_command(
+            "帮我写一份杭州攻略 9966 | 预算2000以内，列清单",
+            message_id="m002",
+        )
+        self.assertFalse(res_dup["accepted"])
+        self.assertEqual(res_dup["reason"], "duplicate")
 
 
 if __name__ == "__main__":

@@ -1757,15 +1757,22 @@
     });
   }
 
-  // -------- 手机扫码遥控 --------
+  // -------- 手机扫码遥控（含发令频道二维码、远程安全 PIN 与远程派活自动接管） --------
+  let lastSeenRemoteCmdId = null;
+
   function renderNtfyPairing(info) {
     state.ntfyPairing = info;
     $("qrImgHttps").src = info.https_qr || "";
     $("qrImgDeeplink").src = info.deep_link_qr || "";
+    if ($("qrImgCmd")) $("qrImgCmd").src = info.in_qr || "";
     $("httpsUrlPreview").textContent = info.https_url || "";
     $("deepLinkPreview").textContent = info.deep_link || "";
+    if ($("cmdUrlPreview")) $("cmdUrlPreview").textContent = info.in_https_url || "";
     $("openNtfyAppLink").href = info.deep_link || "#";
     $("ntfyMaskedTopic").textContent = info.out_topic_masked || info.out_topic || "";
+    if ($("ntfyPinInput") && document.activeElement !== $("ntfyPinInput")) {
+      $("ntfyPinInput").value = info.remote_pin || "8848";
+    }
     if ($("ntfyServerInput").value.trim() !== (info.server_url || "")) {
       $("ntfyServerInput").value = info.server_url || "https://ntfy.sh";
     }
@@ -1781,6 +1788,14 @@
       fbBox.classList.remove("hidden");
       const detailMsg = fb.result?.message ? `（${fb.result.message}）` : "";
       fbBox.textContent = `已收到手机操作：【${fb.action_label}】${detailMsg}`;
+      if (fb.action === "dispatch" && fb.task_id && fb.cmd_id !== lastSeenRemoteCmdId) {
+        lastSeenRemoteCmdId = fb.cmd_id;
+        if (state.activeTaskId !== fb.task_id) {
+          state.activeTaskId = fb.task_id;
+          showToast(`收到手机远程派活，已启动任务 ${fb.task_id}`, "success", 3800);
+          startTaskPolling(fb.task_id);
+        }
+      }
     } else {
       fbBox.classList.add("hidden");
     }
@@ -1824,8 +1839,51 @@
         });
         $("qrPaneHttps").classList.toggle("hidden", mode !== "https");
         $("qrPaneDeeplink").classList.toggle("hidden", mode !== "deeplink");
+        if ($("qrPaneCmd")) $("qrPaneCmd").classList.toggle("hidden", mode !== "cmd");
       });
     });
+
+    if ($("copyCmdTopicBtn")) {
+      $("copyCmdTopicBtn").addEventListener("click", async () => {
+        const topic = state.ntfyPairing?.in_topic || "";
+        if (!topic) return;
+        try {
+          await navigator.clipboard.writeText(topic);
+          showToast("已复制手机发令频道号（在 ntfy 里往该频道发含 PIN 消息即可远程派活）", "success", 3600);
+        } catch {
+          showToast(`发令频道号：${topic}`, "info", 5000);
+        }
+      });
+    }
+
+    if ($("togglePinBtn")) {
+      $("togglePinBtn").addEventListener("click", () => {
+        const inp = $("ntfyPinInput");
+        const isPwd = inp.type === "password";
+        inp.type = isPwd ? "text" : "password";
+        $("togglePinBtn").textContent = isPwd ? "隐藏" : "显示";
+      });
+    }
+
+    if ($("savePinBtn")) {
+      $("savePinBtn").addEventListener("click", async () => {
+        const newPin = ($("ntfyPinInput").value || "").trim();
+        if (newPin.length < 4) {
+          showToast("为了防止误触发，远程安全 PIN 至少设置 4 位字符或数字", "error", 3600);
+          return;
+        }
+        try {
+          const info = await apiFetch("/api/ntfy/pin", {
+            method: "PUT",
+            body: JSON.stringify({ pin: newPin }),
+          });
+          renderNtfyPairing(info);
+          showToast(`远程安全 PIN 已更新！手机发消息任意位置包含「${newPin}」即可远程派活`, "success", 4200);
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      });
+    }
 
     $("copyTopicBtn").addEventListener("click", async () => {
       const topic = state.ntfyPairing?.out_topic || "";
@@ -1907,6 +1965,17 @@
 
     try {
       await Promise.all([loadSettings(), loadPresets(), loadWorkbenchData()]);
+      // 轻轮询手机远程派活回执（有新远程任务时自动接管直播）
+      setInterval(() => {
+        apiFetch("/api/ntfy/pairing")
+          .then((info) => {
+            const fb = info && info.last_command_feedback;
+            if (fb && fb.action === "dispatch" && fb.task_id && fb.cmd_id !== lastSeenRemoteCmdId) {
+              renderNtfyPairing(info);
+            }
+          })
+          .catch(() => {});
+      }, 4500);
     } catch (err) {
       showToast(`加载数据失败：${err.message}`, "error", 5000);
     }

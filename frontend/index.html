@@ -610,6 +610,7 @@
       <div class="qr-tabs" role="tablist">
         <button type="button" class="qr-tab active" data-qr-mode="https" role="tab" aria-selected="true">通用扫码（推荐）</button>
         <button type="button" class="qr-tab" data-qr-mode="deeplink" role="tab" aria-selected="false">客户端直达扫码</button>
+        <button type="button" class="qr-tab" data-qr-mode="cmd" role="tab" aria-selected="false">手机发指令（远程派活）</button>
       </div>
 
       <div class="qr-pane" id="qrPaneHttps">
@@ -617,7 +618,7 @@
           <img id="qrImgHttps" class="qr-image" alt="通用扫码二维码" />
         </div>
         <div class="qr-info">
-          <div class="qr-badge">推荐方式</div>
+          <div class="qr-badge">推荐方式 · 接收进度与放行按钮</div>
           <p class="qr-audience">适合：所有手机（iPhone / 安卓通用）及未安装 App 的用户</p>
           <p class="qr-tip">请使用手机自带相机扫码（微信扫一扫会拦截链接）</p>
           <code class="qr-url" id="httpsUrlPreview"></code>
@@ -635,6 +636,29 @@
           <code class="qr-url" id="deepLinkPreview"></code>
           <a id="openNtfyAppLink" href="#" class="btn btn-soft btn-sm" style="align-self:flex-start">直接唤起 App</a>
         </div>
+      </div>
+
+      <div class="qr-pane hidden" id="qrPaneCmd">
+        <div class="qr-box">
+          <img id="qrImgCmd" class="qr-image" alt="手机发指令二维码" />
+        </div>
+        <div class="qr-info">
+          <div class="qr-badge">手机远程发任务（需带安全 PIN）</div>
+          <p class="qr-audience">扫码打开此频道，发文字即可远程触发电脑流水线执行</p>
+          <p class="qr-tip">消息任意位置包含下方安全 PIN 即可生效；用 <code>|</code> 可分隔主需求与补充要求</p>
+          <p class="hint-text" style="margin:0">示例：<strong>8848 帮我规划 3 天杭州游 | 预算 2000，列清单</strong></p>
+          <code class="qr-url" id="cmdUrlPreview"></code>
+          <button type="button" class="btn btn-soft btn-sm" id="copyCmdTopicBtn" style="align-self:flex-start">复制发令频道号</button>
+        </div>
+      </div>
+
+      <!-- 远程安全 PIN 设置栏 -->
+      <div class="pin-setting-bar">
+        <span class="pin-bar-label">远程安全 PIN：</span>
+        <input id="ntfyPinInput" class="input input-sm" type="password" autocomplete="off" placeholder="至少 4 位字符或数字" style="max-width:170px" />
+        <button type="button" class="btn btn-soft btn-xs" id="togglePinBtn">显示</button>
+        <button type="button" class="btn btn-primary btn-xs" id="savePinBtn">保存 PIN</button>
+        <span class="hint-text">防止陌生人误发消息触发任务</span>
       </div>
 
       <div class="ntfy-controls">

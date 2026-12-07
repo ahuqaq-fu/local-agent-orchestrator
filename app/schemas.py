@@ -268,3 +268,7 @@ class SettingsResponse(BaseModel):
     ok: bool = True
     view_mode: ViewMode = "pipeline"
     settings: dict[str, str] = Field(default_factory=dict)
+
+
+class NtfyPinUpdateRequest(BaseModel):
+    pin: str = Field(..., min_length=4, max_length=32, description="远程安全 PIN（至少 4 位字符或数字）")

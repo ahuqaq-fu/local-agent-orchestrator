@@ -147,6 +147,9 @@ class Database:
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES ('view_mode', 'pipeline');"
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES ('remote_pin', '8848');"
+            )
 
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         with self.connect() as conn:

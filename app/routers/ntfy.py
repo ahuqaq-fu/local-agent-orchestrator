@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.ntfy_service import NtfyService
-from app.schemas import NtfyConfigUpdateRequest
+from app.schemas import NtfyConfigUpdateRequest, NtfyPinUpdateRequest
 from app.security import verify_local_token
 
 router = APIRouter(
@@ -43,6 +43,19 @@ async def update_ntfy_config(
 @router.post("/reset")
 async def reset_ntfy_topics(request: Request) -> dict[str, Any]:
     return await _get_ntfy(request).reset_topics()
+
+
+@router.put("/pin")
+async def update_ntfy_pin(
+    payload: NtfyPinUpdateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    ntfy = _get_ntfy(request)
+    try:
+        ntfy.set_remote_pin(payload.pin)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ntfy.get_pairing_info()
 
 
 @router.post("/test")

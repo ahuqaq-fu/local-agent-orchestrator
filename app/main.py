@@ -45,7 +45,7 @@ def create_app(
 
     app = FastAPI(
         title="流水线协同",
-        version="4.1.1",
+        version="4.2.0",
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
@@ -67,11 +67,26 @@ def create_app(
         cooldown_sec=cooldown_sec,
         power_guard=app.state.power_guard,
     )
+    async def _remote_dispatch(prompt: str, extra: str) -> dict[str, object]:
+        record = orchestrator.create_task(
+            prompt=prompt,
+            extra_input=extra,
+            flow_id="default",
+        )
+        orchestrator.launch_task_background(record["task_id"])
+        return {
+            "ok": True,
+            "task_id": record["task_id"],
+            "status": "queued",
+            "message": f"已启动任务 {record['task_id']}",
+        }
+
     ntfy_service = NtfyService(
         resolved_data,
         app.state.db,
         on_approve=orchestrator.approve_task,
         on_stop=orchestrator.force_stop_task,
+        on_dispatch=_remote_dispatch,
         http_sender=ntfy_http_sender,
     )
     orchestrator.ntfy_service = ntfy_service
