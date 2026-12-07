@@ -294,12 +294,14 @@
   }
 
   // -------- 统一远程安全 PIN 三端同步（严格零硬编码：未设定时保持为空并展示安全锁定提示） --------
-  function syncPinInputs(pinVal) {
+  function syncPinInputs(pinConfigured) {
     ["plPinInput", "gatewayPinInput", "ntfyPinInput"].forEach((id) => {
       const inp = $(id);
       if (inp && document.activeElement !== inp) {
-        inp.value = pinVal || "";
-        inp.placeholder = pinVal ? "已设定个人 PIN（可随时覆盖修改）" : "请设定 4~32 位个人 PIN";
+        inp.value = "";
+        inp.placeholder = pinConfigured
+          ? "已设定个人 PIN（留空不变，输入新码可覆盖）"
+          : "请设定 4~32 位个人 PIN";
       }
     });
   }
@@ -339,8 +341,9 @@
         method: "PUT",
         body: JSON.stringify({ pin: raw }),
       });
+      if ($(inputId)) $(inputId).value = "";
       renderNtfyPairing(info);
-      showToast(`远程安全 PIN 已保存！手机发消息任意位置包含「${raw}」即可生效`, "success", 4200);
+      showToast("远程安全 PIN 已保存生效！（为防泄露界面不回显明文，手机消息任意位置包含您刚设定的 PIN 即可遥控）", "success", 4500);
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -1058,6 +1061,7 @@
       require_approval: Boolean(s.ask_popup ?? s.require_approval),
       ask_popup: Boolean(s.ask_popup ?? s.require_approval),
       timeout_skip_sec: Math.max(0, Math.min(3600, Number.isFinite(Number(s.timeout_skip_sec)) ? Number(s.timeout_skip_sec) : 180)),
+      enabled: s.enabled !== false,
     }));
     const res = await apiFetch("/api/workflows/slots", {
       method: "PUT",
@@ -1194,6 +1198,10 @@
               </div>
 
               <div class="slot-approval-row">
+                <label class="approval-toggle" title="关闭后流水线运行将自动跳过此步骤直接向后接力">
+                  <input type="checkbox" data-field="enabled" ${slot.enabled !== false ? "checked" : ""} />
+                  <span>${slot.enabled !== false ? "启用本步" : "已停用（自动跳过）"}</span>
+                </label>
                 <label class="approval-toggle">
                   <input type="checkbox" data-field="require_approval" ${(slot.ask_popup ?? slot.require_approval) ? "checked" : ""} />
                   <span>完成后需手机确认放行（推送 3 按钮弹窗）</span>
@@ -1338,6 +1346,16 @@
         state.slots[idx].skill_path = e.target.value || null;
         await saveSlotsSilently(false).catch(() => {});
       });
+
+      const enabledInp = card.querySelector('[data-field="enabled"]');
+      if (enabledInp) {
+        enabledInp.addEventListener("change", async (e) => {
+          state.slots[idx].enabled = e.target.checked;
+          renderSlots(false);
+          renderPipelineView();
+          await saveSlotsSilently(false).catch(() => {});
+        });
+      }
 
       card.querySelector('[data-field="require_approval"]').addEventListener("change", async (e) => {
         state.slots[idx].require_approval = e.target.checked;
@@ -1709,11 +1727,12 @@
             const promptText = item.original_prompt || "（无题任务）";
             const summaryText = item.summary || item.deliverable_preview || "点击「查看成果」展开详细内容";
             const isBusy = ["running", "queued", "waiting_approval"].includes(item.status);
+            const durSec = Number(item.total_duration_ms || 0) > 0 ? ` · ${(Number(item.total_duration_ms) / 1000).toFixed(1)}s` : "";
             return `
             <article class="history-item-card ${isActive ? "active" : ""}" data-history-id="${escHtml(item.task_id)}">
               <div class="history-item-top">
                 <span class="neo-badge ${statusBadgeClass(item.status)}">${escHtml(statusText)}</span>
-                <span class="history-time">${escHtml(formatHistoryTime(item.updated_at))}</span>
+                <span class="history-time">${escHtml(formatHistoryTime(item.updated_at))}${escHtml(durSec)}</span>
               </div>
               <div class="history-item-prompt" title="${escHtml(promptText)}">${escHtml(promptText)}</div>
               <div class="history-item-summary" title="${escHtml(summaryText)}">${escHtml(summaryText)}</div>
@@ -1862,9 +1881,6 @@
     try {
       const cfg = await apiFetch("/api/settings");
       applyViewMode(cfg.view_mode || "pipeline");
-      if (cfg.settings && cfg.settings.remote_pin) {
-        syncPinInputs(cfg.settings.remote_pin);
-      }
     } catch {
       applyViewMode("pipeline");
     }
@@ -1936,7 +1952,10 @@
 
         let cardCls = "is-pending";
         let stateLabel = "等待上一棒交卷";
-        if (upperStatus === "COMPLETED" || (sr && idx !== currentIdx && (currentIdx < 0 || idx < currentIdx))) {
+        if (slot.enabled === false) {
+          cardCls = "is-pending";
+          stateLabel = "已停用（跳过）";
+        } else if (upperStatus === "COMPLETED" || (sr && idx !== currentIdx && (currentIdx < 0 || idx < currentIdx))) {
           cardCls = "is-done";
           stateLabel = "已交卷";
         } else if (task && idx === currentIdx) {
@@ -1988,7 +2007,10 @@
     delivEl.innerHTML = task && (task.deliverable || task.summary) ? renderSimpleMarkdown(task.deliverable || task.summary) : `<p>派发任务后，最终成果会以清晰排版展示在这里。</p>`;
 
     if (task) {
-      $("plBlackboxMeta").textContent = `task_id=${task.task_id} · status=${task.status} · version=v${task.version} · lock=${task.lock_state}`;
+      const st = task.stats || {};
+      const durText = Number(st.total_duration_ms || 0) > 0 ? ` · 总耗时 ${(Number(st.total_duration_ms) / 1000).toFixed(2)}s` : "";
+      const statExtra = ` · 顶班${st.fallback_count || 0} / 重试${st.retry_count || 0} / 超时跳过${st.auto_skip_count || 0}`;
+      $("plBlackboxMeta").textContent = `task_id=${task.task_id} · status=${task.status} · version=v${task.version}${durText}${statExtra}`;
       $("plRawEnvelope").textContent = JSON.stringify(task.envelope || {}, null, 2);
       $("plRawLogs").textContent = JSON.stringify(logs, null, 2);
     } else {
@@ -2050,6 +2072,25 @@
         showToast("暂无可导出的任务成果", "info", 2400);
       }
     });
+    if ($("checkUpdateBtn")) {
+      $("checkUpdateBtn").addEventListener("click", async () => {
+        const btn = $("checkUpdateBtn");
+        const hint = $("updateCheckHint");
+        btn.disabled = true;
+        btn.textContent = "检查中...";
+        try {
+          const res = await apiFetch("/api/system/check-update");
+          if (hint) hint.textContent = res.message || "检查完成";
+          showToast(res.message || "检查完成", res.has_update ? "info" : res.ok ? "success" : "info", 4200);
+        } catch (err) {
+          if (hint) hint.textContent = `检查失败：${err.message}`;
+          showToast(`更新检查失败：${err.message}`, "error", 3200);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "检查新版本";
+        }
+      });
+    }
     if ($("quitAppBtn")) {
       $("quitAppBtn").addEventListener("click", async () => {
         try {
@@ -2075,7 +2116,7 @@
     if ($("cmdUrlPreview")) $("cmdUrlPreview").textContent = info.in_https_url || "";
     $("openNtfyAppLink").href = info.deep_link || "#";
     $("ntfyMaskedTopic").textContent = info.out_topic_masked || info.out_topic || "";
-    syncPinInputs(info.remote_pin || "");
+    syncPinInputs(Boolean(info.pin_configured));
     renderPinSecurityStatus(info);
     if ($("ntfyServerInput") && document.activeElement !== $("ntfyServerInput") && $("ntfyServerInput").value.trim() !== (info.server_url || "")) {
       $("ntfyServerInput").value = info.server_url || "https://ntfy.sh";
@@ -2223,8 +2264,7 @@
         box.querySelectorAll("[data-copy-cmd]").forEach((btn) => {
           btn.addEventListener("click", async () => {
             const cmd = btn.dataset.copyCmd || "";
-            const pin = state.ntfyPairing?.remote_pin || "你的PIN";
-            const text = `${pin} ${cmd}`;
+            const text = `你的PIN ${cmd}`;
             try {
               await navigator.clipboard.writeText(text);
               showToast(`已复制指令：${text}`, "success", 2600);

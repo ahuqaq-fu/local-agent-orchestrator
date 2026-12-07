@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -55,11 +57,70 @@ async def get_system_info(request: Request) -> dict[str, Any]:
     db = request.app.state.db
     return {
         "ok": True,
+        "version": "1.0.0",
         "host": HOST,
         "port": PORT,
         "journal_mode": db.get_journal_mode(),
         "tables": db.list_tables(),
     }
+
+
+APP_CURRENT_VERSION = "1.0.0"
+GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/ahuqaq-fu/local-agent-orchestrator/releases/latest"
+GITHUB_RELEASES_PAGE = "https://github.com/ahuqaq-fu/local-agent-orchestrator/releases"
+
+
+def _parse_semver_tuple(ver: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))[:4]]
+    return tuple(nums) if nums else (0,)
+
+
+@router.get("/check-update")
+async def check_for_updates() -> dict[str, Any]:
+    """手动触发的版本更新检查（默认绝不自动联网；严格 5 秒超时；断网安全降级不阻塞）。"""
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+            resp = await client.get(
+                GITHUB_LATEST_RELEASE_API,
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "mobirail/1.0.0"},
+            )
+        if resp.status_code >= 400:
+            return {
+                "ok": False,
+                "offline": True,
+                "current_version": APP_CURRENT_VERSION,
+                "latest_version": APP_CURRENT_VERSION,
+                "has_update": False,
+                "release_url": GITHUB_RELEASES_PAGE,
+                "message": f"暂无法获取远端版本信息（HTTP {resp.status_code}），当前运行 v{APP_CURRENT_VERSION}",
+            }
+        data = resp.json()
+        latest_tag = str(data.get("tag_name") or "").strip().lstrip("vV") or APP_CURRENT_VERSION
+        html_url = str(data.get("html_url") or GITHUB_RELEASES_PAGE).strip()
+        has_update = _parse_semver_tuple(latest_tag) > _parse_semver_tuple(APP_CURRENT_VERSION)
+        return {
+            "ok": True,
+            "offline": False,
+            "current_version": APP_CURRENT_VERSION,
+            "latest_version": latest_tag,
+            "has_update": has_update,
+            "release_url": html_url,
+            "message": (
+                f"发现新版本 v{latest_tag}（当前 v{APP_CURRENT_VERSION}），可前往 Releases 下载更新"
+                if has_update
+                else f"当前已是最新正式版 v{APP_CURRENT_VERSION}"
+            ),
+        }
+    except Exception:
+        return {
+            "ok": False,
+            "offline": True,
+            "current_version": APP_CURRENT_VERSION,
+            "latest_version": APP_CURRENT_VERSION,
+            "has_update": False,
+            "release_url": GITHUB_RELEASES_PAGE,
+            "message": f"当前处于离线或网络受限环境，已安全跳过更新检查（当前版本 v{APP_CURRENT_VERSION}）",
+        }
 
 
 class DshCoordinatorSwitchRequest(BaseModel):
@@ -82,7 +143,7 @@ async def get_dsh_coordinator_status(request: Request) -> dict[str, Any]:
         else:
             db.set_setting("coordinator_agent_id", "builtin_dsh")
             dsh.set_coordinator("builtin_dsh", "dsh")
-    ntfy_info = request.app.state.ntfy.get_pairing_info() if hasattr(request.app.state, "ntfy") else {}
+    ntfy_info = request.app.state.ntfy.get_public_status() if hasattr(request.app.state, "ntfy") else {}
     return dsh.get_snapshot(ntfy_info=ntfy_info)
 
 
@@ -105,7 +166,7 @@ async def switch_dsh_coordinator(
 
     db.set_setting("coordinator_agent_id", target_id)
     dsh.set_coordinator(target_id, display_name)
-    ntfy_info = request.app.state.ntfy.get_pairing_info() if hasattr(request.app.state, "ntfy") else {}
+    ntfy_info = request.app.state.ntfy.get_public_status() if hasattr(request.app.state, "ntfy") else {}
     snap = dsh.get_snapshot(ntfy_info=ntfy_info)
     snap["ok"] = True
     snap["message"] = f"已将全局流水线协调员切换为「{display_name}」（权限仍严格锁定为流转与汇报）"

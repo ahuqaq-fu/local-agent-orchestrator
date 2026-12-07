@@ -141,11 +141,12 @@ class Step6DualViewAndSettingsTests(unittest.IsolatedAsyncioTestCase):
             token = await self._get_token(client)
             headers = {"X-DSH-Token": token}
 
-            # 1. 零硬编码原则：首次启动未设 PIN（安全锁定态），且三张二维码均为合法 SVG XML
+            # 1. 零硬编码与脱敏原则：首次启动未设 PIN（安全锁定态），接口绝不返回明文 remote_pin
             r_pair = await client.get("/api/ntfy/pairing", headers=headers)
             self.assertEqual(r_pair.status_code, 200)
             info = r_pair.json()
-            self.assertEqual(info["remote_pin"], "")
+            self.assertNotIn("remote_pin", info)
+            self.assertEqual(info["remote_pin_masked"], "")
             self.assertFalse(info["pin_configured"])
             for k in ("https_qr", "deep_link_qr", "in_qr"):
                 raw = base64.b64decode(info[k].split(",", 1)[1])
@@ -156,10 +157,12 @@ class Step6DualViewAndSettingsTests(unittest.IsolatedAsyncioTestCase):
             r_short = await client.put("/api/ntfy/pin", headers=headers, json={"pin": "123"})
             self.assertEqual(r_short.status_code, 422)
 
-            # 3. 更新为自定义 PIN 9966
+            # 3. 更新为自定义 PIN 9966，返回体仍严格脱敏不回传明文
             r_ok = await client.put("/api/ntfy/pin", headers=headers, json={"pin": "9966"})
             self.assertEqual(r_ok.status_code, 200)
-            self.assertEqual(r_ok.json()["remote_pin"], "9966")
+            self.assertNotIn("remote_pin", r_ok.json())
+            self.assertTrue(r_ok.json()["pin_configured"])
+            self.assertEqual(r_ok.json()["remote_pin_masked"], "••••")
 
         ntfy = app.state.ntfy
         # 4. 无 PIN 消息应被安全拦截

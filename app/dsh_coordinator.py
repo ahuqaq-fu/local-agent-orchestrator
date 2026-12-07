@@ -136,6 +136,6 @@ class DshCoordinator:
             "ntfy_connected": bool(ntfy.get("listener_connected")),
             "ntfy_running": bool(ntfy.get("listener_running")),
             "ntfy_intercepted_count": int(ntfy.get("intercepted_count", 0)),
-            "remote_pin_enabled": bool(ntfy.get("remote_pin")),
+            "remote_pin_enabled": bool(ntfy.get("pin_configured")),
             "updated_at": self.updated_at,
         }

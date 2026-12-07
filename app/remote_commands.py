@@ -74,61 +74,83 @@ class ParsedRemoteCommand:
     action: str
     argument: str = ""
     extra: str = ""
+    target_task_id: str = ""
+
+
+_TARGET_TASK_RE = re.compile(r"(?:^|\s)[#@]?(task_[A-Za-z0-9_-]{4,40})(?=\s|$|[：:])")
 
 
 def parse_remote_command(clean_text: str) -> ParsedRemoteCommand:
     """
     将已通过 PIN 校验并剔除 PIN 的纯净中文/英文远程指令路由到全量 4 大类指令集；
+    支持携带 #task_xxxx 定向指定多任务中的目标任务；
     若不命中内置控制词，则作为新任务派发（支持 | 分隔主需求与补充要求）。
     """
     raw = str(clean_text or "").strip()
-    norm = raw.strip("！!。.，, ").lower()
+    target_task_id = ""
+    m_tid = _TARGET_TASK_RE.search(raw)
+    stripped_for_cmd = raw
+    if m_tid:
+        target_task_id = m_tid.group(1)
+        stripped_for_cmd = (raw[: m_tid.start()] + " " + raw[m_tid.end() :]).strip()
+        stripped_for_cmd = " ".join(stripped_for_cmd.split())
+    norm = stripped_for_cmd.strip("！!。.，, ").lower()
 
     # 1) 侦察类
     if norm in ("状态", "status", "进度", "查状态", "当前状态"):
-        return ParsedRemoteCommand(category="recon", action="status")
+        return ParsedRemoteCommand(category="recon", action="status", target_task_id=target_task_id)
     if norm in ("看产物", "产物", "成果", "看成果", "deliverable"):
-        return ParsedRemoteCommand(category="recon", action="view_artifact")
+        return ParsedRemoteCommand(category="recon", action="view_artifact", target_task_id=target_task_id)
     if norm in ("看日志", "日志", "logs", "log"):
-        return ParsedRemoteCommand(category="recon", action="view_logs")
+        return ParsedRemoteCommand(category="recon", action="view_logs", target_task_id=target_task_id)
 
     # 2) 验收类
     if norm in ("汇报现有成果", "汇报成果", "成果汇报", "验收简报", "体检简报", "brief"):
-        return ParsedRemoteCommand(category="review", action="brief_report")
+        return ParsedRemoteCommand(category="review", action="brief_report", target_task_id=target_task_id)
     if norm in ("严格审查", "深度审查", "审查", "strict_review"):
-        return ParsedRemoteCommand(category="review", action="strict_review")
+        return ParsedRemoteCommand(category="review", action="strict_review", target_task_id=target_task_id)
     if norm in ("对比差异", "差异", "diff", "比对差异"):
-        return ParsedRemoteCommand(category="review", action="diff_compare")
+        return ParsedRemoteCommand(category="review", action="diff_compare", target_task_id=target_task_id)
 
     # 3) 干预类（带参数优先匹配）
-    m_revise = re.match(r"^(?:按这个改|这样改|修改意见)\s*[：:]\s*(.+)$", raw, flags=re.S)
+    m_revise = re.match(r"^(?:按这个改|这样改|修改意见)\s*[：:]\s*(.+)$", stripped_for_cmd, flags=re.S)
     if m_revise:
-        return ParsedRemoteCommand(category="intervene", action="revise_with_note", argument=m_revise.group(1).strip())
+        return ParsedRemoteCommand(
+            category="intervene",
+            action="revise_with_note",
+            argument=m_revise.group(1).strip(),
+            target_task_id=target_task_id,
+        )
 
-    m_extra = re.match(r"^(?:补充要求|补充条件|追加要求)\s*[：:]\s*(.+)$", raw, flags=re.S)
+    m_extra = re.match(r"^(?:补充要求|补充条件|追加要求)\s*[：:]\s*(.+)$", stripped_for_cmd, flags=re.S)
     if m_extra:
-        return ParsedRemoteCommand(category="intervene", action="append_extra", argument=m_extra.group(1).strip())
+        return ParsedRemoteCommand(
+            category="intervene",
+            action="append_extra",
+            argument=m_extra.group(1).strip(),
+            target_task_id=target_task_id,
+        )
 
     if norm in ("交给antigravity", "交给 antigravity", "切给antigravity", "换antigravity", "交给agy"):
-        return ParsedRemoteCommand(category="intervene", action="handover_antigravity")
+        return ParsedRemoteCommand(category="intervene", action="handover_antigravity", target_task_id=target_task_id)
     if norm in ("跳过", "跳过本步", "skip"):
-        return ParsedRemoteCommand(category="intervene", action="skip")
+        return ParsedRemoteCommand(category="intervene", action="skip", target_task_id=target_task_id)
     if norm in ("暂停", "pause"):
-        return ParsedRemoteCommand(category="intervene", action="pause")
+        return ParsedRemoteCommand(category="intervene", action="pause", target_task_id=target_task_id)
     if norm in ("继续", "放行", "ok", "okay", "批准", "同意", "approve", "放行下一步", "拍板", "拍板放行", "resume"):
-        return ParsedRemoteCommand(category="intervene", action="continue")
+        return ParsedRemoteCommand(category="intervene", action="continue", target_task_id=target_task_id)
     if norm in ("重做本步", "重做", "重跑本步", "redo"):
-        return ParsedRemoteCommand(category="intervene", action="redo_step")
+        return ParsedRemoteCommand(category="intervene", action="redo_step", target_task_id=target_task_id)
     if norm in ("回滚", "退回上一步", "rollback"):
-        return ParsedRemoteCommand(category="intervene", action="rollback")
+        return ParsedRemoteCommand(category="intervene", action="rollback", target_task_id=target_task_id)
     if norm in ("停止", "stop", "取消", "紧急停止", "立即停止", "中止"):
-        return ParsedRemoteCommand(category="intervene", action="stop")
+        return ParsedRemoteCommand(category="intervene", action="stop", target_task_id=target_task_id)
 
     # 4) 交付类
     if norm in ("发我原件", "发原件", "原件", "send_files", "下载原件"):
-        return ParsedRemoteCommand(category="deliver", action="send_original")
+        return ParsedRemoteCommand(category="deliver", action="send_original", target_task_id=target_task_id)
     if norm in ("确认归档", "归档", "完工归档", "archive"):
-        return ParsedRemoteCommand(category="deliver", action="confirm_archive")
+        return ParsedRemoteCommand(category="deliver", action="confirm_archive", target_task_id=target_task_id)
 
     # 5) 其余文本：远程派发新任务（支持 | 分隔主需求与补充要求）
     if "|" in raw:

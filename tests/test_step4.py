@@ -151,7 +151,8 @@ class Step4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
             for act in payload["actions"]:
                 self.assertEqual(act["url"], f"https://ntfy.sh/{info['in_topic']}")
                 self.assertTrue(act["clear"])
-                self.assertIn("a7K9", act["body"])
+                self.assertNotIn("a7K9", act["body"])
+                self.assertTrue(act["body"].startswith("act_"))
 
             # 重置频道立即作废旧频道
             r_reset = await client.post("/api/ntfy/reset", headers=headers)
@@ -220,13 +221,14 @@ class Step4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.state.power_guard.is_preventing_sleep)
             self.assertGreaterEqual(len(self.sent_notifications), 1)
 
-            # 提取通知第 3 按钮（固定为「跳过」，带当前用户 PIN 且 clear=True）
+            # 提取通知第 3 按钮（固定为「跳过」，使用一次性动作令牌且 clear=True，不泄露永久 PIN）
             last_actions = self.sent_notifications[-1][1]["actions"]
             self.assertEqual(len(last_actions), 3)
             self.assertEqual(last_actions[2]["label"], "跳过")
             self.assertTrue(last_actions[2]["clear"])
             skip_body = last_actions[2]["body"]
-            self.assertIn("p9X4", skip_body)
+            self.assertNotIn("p9X4", skip_body)
+            self.assertTrue(skip_body.startswith("act_"))
 
             # 2.2 模拟手机端连续发送两次完全相同的 message_id（模拟断网重传）
             res_first = await app.state.ntfy.process_incoming_command(skip_body, message_id="msg_skip_001")

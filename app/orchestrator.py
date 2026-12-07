@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 import threading
 import time
@@ -31,6 +32,10 @@ from app.security import SecurityManager
 from app.skill_loader import build_step_system_prompt
 
 logger = logging.getLogger(__name__)
+
+MAX_REMOTE_NOTE_CHARS = 2000
+MAX_ACCUMULATED_EXTRA_CHARS = 6000
+_TASK_ID_HINT_RE = re.compile(r"(?:#|@)?(task_[A-Za-z0-9_-]{4,40})")
 
 AdapterFactory = Callable[[dict[str, Any], str | None], BaseAdapter]
 
@@ -464,8 +469,17 @@ class WorkflowOrchestrator:
             return {"ok": True, "task_id": target_id, "message": f"任务 {target_id} 已放行"}
         return {"ok": False, "task_id": target_id, "message": "该任务当前未处于等待审批状态"}
 
-    def _find_target_task_id(self, prefer_waiting: bool = False) -> str:
-        """定位当前最相关的活跃或最近任务 ID（供全量远程指令路由使用）。"""
+    def _find_target_task_id(self, prefer_waiting: bool = False, explicit_hint: str = "") -> str:
+        """定位当前最相关的活跃或最近任务 ID（支持手机指令携带 #task_xxx 定向控制，避免多任务并发误命中）。"""
+        if explicit_hint:
+            m = _TASK_ID_HINT_RE.search(explicit_hint)
+            if m:
+                candidate = m.group(1)
+                if self.db.get_task_envelope(candidate) is not None:
+                    return candidate
+                for item in self.list_tasks(limit=30):
+                    if item["task_id"].startswith(candidate):
+                        return item["task_id"]
         tasks = self.list_tasks(limit=20)
         if prefer_waiting:
             for item in tasks:
@@ -534,13 +548,17 @@ class WorkflowOrchestrator:
         - 交付类：send_original / confirm_archive
         """
         action = parsed.action
-        task_id = self._find_target_task_id(prefer_waiting=(action in ("skip", "continue", "redo_step", "rollback", "confirm_archive", "revise_with_note")))
+        task_id = self._find_target_task_id(
+            prefer_waiting=(action in ("skip", "continue", "redo_step", "rollback", "confirm_archive", "revise_with_note")),
+            explicit_hint=parsed.target_task_id,
+        )
 
         async def _push(title: str, msg: str, *, scene: str = "checkpoint_mid", actions: bool = False, priority: int = 3) -> None:
             if self.ntfy_service is not None:
                 try:
+                    tagged_title = f"{title} [#{task_id}]" if (task_id and task_id not in title) else title
                     await self.ntfy_service.send_mobile_notification(
-                        title=title,
+                        title=tagged_title,
                         message=msg,
                         task_id=task_id,
                         include_actions=actions,
@@ -663,7 +681,7 @@ class WorkflowOrchestrator:
             return res
 
         if action == "revise_with_note":
-            note = parsed.argument.strip()
+            note = parsed.argument.strip()[:MAX_REMOTE_NOTE_CHARS]
             if not task_id:
                 msg = "暂无可修改的目标任务"
                 await _push("✏️ 修改提示", msg)
@@ -672,10 +690,14 @@ class WorkflowOrchestrator:
                 res = await self.approve_task(task_id, decision="redo", source="mobile_remote", note=note)
                 await _push("✏️ 已注入修改意见并重做本步", f"修改意见：{note[:180]}", priority=4)
                 return res
-            # 若任务已完结，基于原产物自动发起定向修订任务
+            # 若任务已完结，基于原产物自动发起定向修订任务（严格限制累计上下文长度防膨胀）
             detail = self.get_task_detail(task_id) or {}
+            base_prompt = str(detail.get("original_prompt") or "").strip()
+            if len(base_prompt) > MAX_ACCUMULATED_EXTRA_CHARS - len(note) - 80:
+                keep = max(400, MAX_ACCUMULATED_EXTRA_CHARS - len(note) - 100)
+                base_prompt = base_prompt[:keep] + "\n...（历史修订已截断）"
             new_rec = self.create_task(
-                prompt=f"{detail.get('original_prompt') or ''}\n\n【用户手机定向修改意见】\n{note}",
+                prompt=f"{base_prompt}\n\n【用户手机定向修改意见】\n{note}",
                 extra_input=f"基于上一版成果修订：{str(detail.get('deliverable') or '')[:1500]}",
             )
             self.launch_task_background(new_rec["task_id"])
@@ -684,23 +706,25 @@ class WorkflowOrchestrator:
             return {"ok": True, "action": action, "task_id": new_rec["task_id"], "message": msg}
 
         if action == "append_extra":
-            cond = parsed.argument.strip()
+            cond = parsed.argument.strip()[:MAX_REMOTE_NOTE_CHARS]
             if not task_id:
                 msg = "当前没有活跃任务可追加要求"
                 await _push("➕ 补充要求提示", msg)
                 return {"ok": False, "action": action, "message": msg}
-            await self.update_envelope_cas(
-                task_id,
-                lambda cur: (
-                    {
-                        **cur["envelope"],
-                        "extra_input": (str(cur["envelope"].get("extra_input") or "") + f"\n[手机追加要求] {cond}").strip(),
-                    },
+
+            def _append_bounded_extra(cur: dict[str, Any]) -> tuple[dict[str, Any], str, str, str | None]:
+                prev = str(cur["envelope"].get("extra_input") or "").strip()
+                merged = (f"{prev}\n[手机追加要求] {cond}").strip() if prev else f"[手机追加要求] {cond}"
+                if len(merged) > MAX_ACCUMULATED_EXTRA_CHARS:
+                    merged = "...（早期补充要求已截断）\n" + merged[-(MAX_ACCUMULATED_EXTRA_CHARS - 24):]
+                return (
+                    {**cur["envelope"], "extra_input": merged},
                     cur["current_slot_id"],
                     cur["author_agent"],
                     None,
-                ),
-            )
+                )
+
+            await self.update_envelope_cas(task_id, _append_bounded_extra)
             msg = f"已向任务 {task_id} 追加补充要求：{cond[:150]}"
             await _push("➕ 补充要求已注入", msg)
             return {"ok": True, "action": action, "task_id": task_id, "message": msg}
@@ -946,7 +970,40 @@ class WorkflowOrchestrator:
             raise KeyError(f"任务不存在: {task_id}")
 
         flow_id = row["flow_id"]
-        slots = self.db.ensure_default_workflow_slots(flow_id)
+        all_slots = self.db.ensure_default_workflow_slots(flow_id)
+        disabled_slots = [s for s in all_slots if not s.get("enabled", True)]
+        slots = [s for s in all_slots if s.get("enabled", True)]
+        if not slots:
+            err_msg = "所有流水线步骤均已关闭，请至少启用一个步骤后再运行任务"
+            await self.update_envelope_cas(
+                task_id,
+                lambda cur: (
+                    {**cur["envelope"], "task_status": "failed", "summary": err_msg},
+                    cur["current_slot_id"],
+                    cur["author_agent"],
+                    "failed",
+                ),
+            )
+            self.db.add_execution_log(
+                task_id=task_id,
+                slot_id=None,
+                agent_id="system",
+                status="error",
+                summary=err_msg,
+                duration_ms=0,
+            )
+            self.render_readonly_board()
+            return self.get_task_detail(task_id) or {}
+        if disabled_slots:
+            skipped_names = "、".join(f"步骤{s['step_order']}({s['role_name']})" for s in disabled_slots)
+            self.db.add_execution_log(
+                task_id=task_id,
+                slot_id=None,
+                agent_id="system",
+                status="disabled_skipped",
+                summary=f"已按用户配置自动跳过停用步骤：{skipped_names}",
+                duration_ms=0,
+            )
         env_state = row["envelope"]
         original_prompt = str(env_state.get("original_prompt") or "")
         extra_input = str(env_state.get("extra_input") or "")
@@ -1337,15 +1394,15 @@ class WorkflowOrchestrator:
                     )
                     if self.ntfy_service is not None:
                         await self.ntfy_service.send_mobile_notification(
-                            title=f"任务已完成 · {slot['role_name']}",
+                            title=f"任务已完成 · {slot['role_name']} [#{task_id}]",
                             message=step_envelope.summary,
                             task_id=task_id,
                             include_actions=True,
                             scene="checkpoint_final",
                             priority=3,
                         )
-                    break
                     self.render_readonly_board()
+                    break
 
                 slot_idx = next_slot_idx
 
@@ -1394,12 +1451,64 @@ class WorkflowOrchestrator:
             self._stop_requested.discard(task_id)
             self.power_guard.release(task_id)
 
+    def _build_task_stats(
+        self,
+        step_results: list[dict[str, Any]],
+        logs: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """汇总单次任务总耗时、各步耗时/工具与顶班/重试/超时跳过统计（零副作用，兼容历史记录）。"""
+        slot_dur: dict[str, int] = {}
+        total_ms = 0
+        fallback_cnt = 0
+        retry_cnt = 0
+        auto_skip_cnt = 0
+        disabled_skip_cnt = 0
+
+        for lg in logs:
+            st = str(lg.get("status") or "").lower()
+            dur = max(0, int(lg.get("duration_ms") or 0))
+            total_ms += dur
+            sid = str(lg.get("slot_id") or "")
+            if sid and dur > 0:
+                slot_dur[sid] = slot_dur.get(sid, 0) + dur
+            if st == "fallback":
+                fallback_cnt += 1
+            elif st in ("retry", "error", "revising"):
+                retry_cnt += 1
+            elif st == "auto_skipped":
+                auto_skip_cnt += 1
+            elif st == "disabled_skipped":
+                disabled_skip_cnt += 1
+
+        step_timings: list[dict[str, Any]] = []
+        for sr in step_results:
+            sid = str(sr.get("slot_id") or "")
+            step_timings.append(
+                {
+                    "step_order": int(sr.get("step_order") or 0),
+                    "role_name": str(sr.get("role_name") or ""),
+                    "agent_name": str(sr.get("agent_name") or sr.get("author_agent") or ""),
+                    "duration_ms": slot_dur.get(sid, 0),
+                }
+            )
+
+        return {
+            "total_duration_ms": total_ms,
+            "steps_executed": len(step_results),
+            "fallback_count": fallback_cnt,
+            "retry_count": retry_cnt,
+            "auto_skip_count": auto_skip_cnt,
+            "disabled_skip_count": disabled_skip_cnt,
+            "step_timings": step_timings,
+        }
+
     def get_task_detail(self, task_id: str) -> dict[str, Any] | None:
         row = self.db.get_task_envelope(task_id)
         if not row:
             return None
         env = row["envelope"]
         logs = self.db.list_execution_logs(task_id)
+        step_results = list(env.get("step_results") or [])
         return {
             "task_id": row["task_id"],
             "flow_id": row["flow_id"],
@@ -1412,8 +1521,9 @@ class WorkflowOrchestrator:
             "summary": str(env.get("summary") or ""),
             "deliverable": str(env.get("deliverable") or ""),
             "revisions_used": int(env.get("revisions_used") or 0),
-            "step_results": list(env.get("step_results") or []),
+            "step_results": step_results,
             "logs": logs,
+            "stats": self._build_task_stats(step_results, logs),
             "envelope": env,
             "updated_at": row["updated_at"],
         }
@@ -1423,6 +1533,8 @@ class WorkflowOrchestrator:
         items: list[dict[str, Any]] = []
         for row in rows:
             env = row["envelope"]
+            logs = self.db.list_execution_logs(row["task_id"])
+            total_ms = sum(max(0, int(lg.get("duration_ms") or 0)) for lg in logs)
             items.append(
                 {
                     "task_id": row["task_id"],
@@ -1436,6 +1548,7 @@ class WorkflowOrchestrator:
                     "extra_input": str(env.get("extra_input") or ""),
                     "summary": str(env.get("summary") or ""),
                     "deliverable_preview": str(env.get("deliverable") or "")[:220],
+                    "total_duration_ms": total_ms,
                     "updated_at": row["updated_at"],
                 }
             )

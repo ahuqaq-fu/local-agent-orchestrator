@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import hmac
 import json
@@ -11,6 +12,7 @@ import os
 import platform
 import re
 import secrets
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,61 @@ _META_TOKEN_RE = re.compile(
     r'<meta\s+name=["\']dsh-token["\']\s+content=["\'][^"\']*["\']\s*/?>',
     re.IGNORECASE,
 )
+
+
+def _dpapi_protect(plaintext: bytes) -> bytes | None:
+    """Windows 原生 DPAPI（CryptProtectData）加密，绑定当前系统用户凭据，无法通过主机名/环境变量反推。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        from ctypes import wintypes
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        buf = ctypes.create_string_buffer(plaintext, len(plaintext))
+        in_blob = DATA_BLOB(len(plaintext), buf)
+        out_blob = DATA_BLOB()
+        # CRYPTPROTECT_UI_FORBIDDEN = 0x01
+        if not crypt32.CryptProtectData(
+            ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)
+        ):
+            return None
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return None
+
+
+def _dpapi_unprotect(ciphertext: bytes) -> bytes | None:
+    """Windows 原生 DPAPI（CryptUnprotectData）解密。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        from ctypes import wintypes
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
+        in_blob = DATA_BLOB(len(ciphertext), buf)
+        out_blob = DATA_BLOB()
+        if not crypt32.CryptUnprotectData(
+            ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)
+        ):
+            return None
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return None
 
 
 def _derive_machine_key(salt: bytes) -> bytes:
@@ -137,13 +194,25 @@ class SecurityManager:
         )
 
     def _set_fallback_secret(self, key_ref: str, secret_value: str) -> None:
+        vault = self._load_fallback_vault()
+        raw_bytes = secret_value.encode("utf-8")
+        dpapi_blob = _dpapi_protect(raw_bytes)
+        if dpapi_blob is not None:
+            vault["entries"][key_ref] = {
+                "scheme": "dpapi",
+                "blob": base64.b64encode(dpapi_blob).decode("ascii"),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self._save_fallback_vault(vault)
+            return
+
         salt = secrets.token_bytes(16)
         nonce = secrets.token_bytes(16)
         key = _derive_machine_key(salt)
-        ciphertext = _xor_stream(secret_value.encode("utf-8"), key, nonce)
+        ciphertext = _xor_stream(raw_bytes, key, nonce)
         mac = hmac.new(key, nonce + ciphertext, hashlib.sha256).digest()
-        vault = self._load_fallback_vault()
         vault["entries"][key_ref] = {
+            "scheme": "pbkdf2_ctr",
             "salt": base64.b64encode(salt).decode("ascii"),
             "nonce": base64.b64encode(nonce).decode("ascii"),
             "ct": base64.b64encode(ciphertext).decode("ascii"),
@@ -158,6 +227,9 @@ class SecurityManager:
         if not isinstance(item, dict):
             return None
         try:
+            if item.get("scheme") == "dpapi" and "blob" in item:
+                plain = _dpapi_unprotect(base64.b64decode(item["blob"]))
+                return plain.decode("utf-8") if plain is not None else None
             salt = base64.b64decode(item["salt"])
             nonce = base64.b64decode(item["nonce"])
             ciphertext = base64.b64decode(item["ct"])

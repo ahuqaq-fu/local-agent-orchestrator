@@ -174,6 +174,10 @@ class Database:
                 conn.execute(
                     "ALTER TABLE workflow_slots ADD COLUMN timeout_skip_sec INTEGER NOT NULL DEFAULT 180;"
                 )
+            if "enabled" not in cols:
+                conn.execute(
+                    "ALTER TABLE workflow_slots ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;"
+                )
             # 平滑迁移旧版 agent_registry CHECK 约束，允许 web_playwright 网页端执行器
             tbl_row = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='agent_registry';"
@@ -256,6 +260,29 @@ class Database:
                 """,
                 (key, str(value), _utc_now()),
             )
+
+    def increment_user_setting(self, key: str, delta: int = 1) -> int:
+        """原子递增 user_settings 整型计数（单条 SQLite 事务防并发竞态丢失）。"""
+        now = _utc_now()
+        step = int(delta)
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_settings (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = CAST(COALESCE(CAST(value AS INTEGER), 0) + ? AS TEXT),
+                    updated_at = excluded.updated_at;
+                """,
+                (key, str(step), now, step),
+            )
+            row = conn.execute(
+                "SELECT value FROM user_settings WHERE key = ?;",
+                (key,),
+            ).fetchone()
+            try:
+                return int(row["value"]) if row else step
+            except (TypeError, ValueError):
+                return step
 
     def delete_user_setting(self, key: str) -> None:
         with self.connect() as conn:
@@ -589,6 +616,7 @@ class Database:
             req_app = bool(r["require_approval"]) if "require_approval" in keys else False
             ask_pop = bool(r["ask_popup"]) if "ask_popup" in keys else req_app
             timeout_sec = int(r["timeout_skip_sec"]) if ("timeout_skip_sec" in keys and r["timeout_skip_sec"] is not None) else 180
+            is_enabled = bool(r["enabled"]) if ("enabled" in keys and r["enabled"] is not None) else True
             result.append(
                 {
                     "slot_id": r["slot_id"],
@@ -601,6 +629,7 @@ class Database:
                     "require_approval": req_app or ask_pop,
                     "ask_popup": ask_pop or req_app,
                     "timeout_skip_sec": max(0, min(3600, timeout_sec)),
+                    "enabled": is_enabled,
                     "updated_at": r["updated_at"],
                 }
             )
@@ -636,13 +665,14 @@ class Database:
                     timeout_skip_sec = max(0, min(3600, int(raw_timeout)))
                 except (TypeError, ValueError):
                     timeout_skip_sec = 180
+                enabled_flag = 1 if item.get("enabled", True) else 0
                 conn.execute(
                     """
                     INSERT INTO workflow_slots (
                         slot_id, flow_id, step_order, role_name,
                         bound_agent_id, required_capabilities, skill_path,
-                        require_approval, ask_popup, timeout_skip_sec, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        require_approval, ask_popup, timeout_skip_sec, enabled, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         slot_id,
@@ -655,6 +685,7 @@ class Database:
                         popup_flag,
                         popup_flag,
                         timeout_skip_sec,
+                        enabled_flag,
                         now,
                     ),
                 )
@@ -863,6 +894,15 @@ class Database:
             conn.execute("DELETE FROM gate_decisions WHERE task_id = ?", (task_id,))
             cur = conn.execute("DELETE FROM task_envelopes WHERE task_id = ?", (task_id,))
             return cur.rowcount > 0
+
+    def has_ntfy_cmd(self, cmd_id: str) -> bool:
+        """只读检查手机指令 ID 是否已执行过（用于断网重连重传前置去重，避免误触 PIN 失败计数）。"""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM ntfy_cmd_history WHERE cmd_id = ? LIMIT 1;",
+                (cmd_id.strip(),),
+            ).fetchone()
+            return row is not None
 
     def record_ntfy_cmd_if_new(self, cmd_id: str, action: str) -> bool:
         """原子记录手机指令 ID；若已存在返回 False（防重放），首次返回 True。"""

@@ -4,12 +4,79 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
+import logging
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
 from app.adapters.base import BaseAdapter, ExecuteResult, TestResult, clean_output
 from app.config import DATA_DIR
+
+logger = logging.getLogger(__name__)
+
+_SELECTOR_OVERRIDE_LIST_KEYS: tuple[str, ...] = (
+    "input_selectors",
+    "send_selectors",
+    "stop_selectors",
+    "response_selectors",
+)
+
+
+def load_selector_overrides(data_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+    """
+    从受控数据目录读取可选的 web_selectors.json 热覆盖配置（严禁外部路径穿越）：
+    - 未配置或文件损坏时静默降级返回空字典，使用内置默认选择器；
+    - 仅允许白名单选择器字段覆盖，避免配置污染。
+    """
+    base = (Path(data_dir) if data_dir is not None else DATA_DIR).resolve()
+    cfg_path = (base / "web_selectors.json").resolve()
+    if cfg_path.parent != base or not cfg_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        clean: dict[str, dict[str, Any]] = {}
+        for prov, entry in raw.items():
+            if not isinstance(prov, str) or not isinstance(entry, dict):
+                continue
+            p_key = prov.strip().lower()
+            merged_entry: dict[str, Any] = {}
+            if isinstance(entry.get("url"), str) and entry["url"].strip().startswith(("https://", "http://")):
+                merged_entry["url"] = entry["url"].strip()
+            for lk in _SELECTOR_OVERRIDE_LIST_KEYS:
+                vals = entry.get(lk)
+                if isinstance(vals, list):
+                    valid_sels = [str(s).strip() for s in vals if isinstance(s, str) and str(s).strip()]
+                    if valid_sels:
+                        merged_entry[lk] = valid_sels
+            if merged_entry:
+                clean[p_key] = merged_entry
+        return clean
+    except Exception as exc:
+        logger.warning("读取 web_selectors.json 失败，已回退内置默认选择器: %s", exc)
+        return {}
+
+# 按事件循环隔离的持久化浏览器目录并发锁，防止同一 user_data_dir 并发冷启动引发 Chromium 目录锁冲突与资源耗尽
+_LOOP_PROFILE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_profile_lock(profile_dir: Path) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    locks = _LOOP_PROFILE_LOCKS.get(loop)
+    if locks is None:
+        locks = {}
+        _LOOP_PROFILE_LOCKS[loop] = locks
+    key = str(profile_dir.resolve()).lower()
+    lock = locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[key] = lock
+    return lock
 
 WEB_AI_PROVIDERS: dict[str, dict[str, Any]] = {
     "gemini": {
@@ -147,15 +214,22 @@ class WebPlaywrightAdapter(BaseAdapter):
 
     adapter_type = "web_playwright"
 
-    def _resolve_provider(self) -> tuple[str, dict[str, Any]]:
+    def _resolve_provider(self, data_dir: Path | None = None) -> tuple[str, dict[str, Any]]:
         raw = str(self.endpoint_config.get("provider") or "").strip().lower()
+        chosen_key = "gemini"
         if raw in WEB_AI_PROVIDERS:
-            return raw, WEB_AI_PROVIDERS[raw]
-        url = str(self.endpoint_config.get("base_url") or "").strip().lower()
-        for key, spec in WEB_AI_PROVIDERS.items():
-            if key in url or spec["url"].split("//", 1)[-1].split("/", 1)[0] in url:
-                return key, spec
-        return "gemini", WEB_AI_PROVIDERS["gemini"]
+            chosen_key = raw
+        else:
+            url = str(self.endpoint_config.get("base_url") or "").strip().lower()
+            for key, spec in WEB_AI_PROVIDERS.items():
+                if key in url or spec["url"].split("//", 1)[-1].split("/", 1)[0] in url:
+                    chosen_key = key
+                    break
+        base_spec = dict(WEB_AI_PROVIDERS[chosen_key])
+        overrides = load_selector_overrides(data_dir=data_dir)
+        if chosen_key in overrides:
+            base_spec.update(overrides[chosen_key])
+        return chosen_key, base_spec
 
     def _resolve_profile_dir(self, provider: str) -> Path:
         custom = str(self.endpoint_config.get("profile_dir") or "").strip()
@@ -212,6 +286,19 @@ class WebPlaywrightAdapter(BaseAdapter):
 
         from playwright.async_api import async_playwright
 
+        profile_lock = _get_profile_lock(profile_dir)
+        lock_wait_sec = max(15.0, min(self.timeout_sec, 60.0))
+        try:
+            await asyncio.wait_for(profile_lock.acquire(), timeout=lock_wait_sec)
+        except (asyncio.TimeoutError, TimeoutError):
+            return ExecuteResult(
+                ok=False,
+                output="",
+                latency_ms=max(1, int((time.perf_counter() - started) * 1000)),
+                error_message=f"{spec['name']} 浏览器目录正忙（等待并发锁超过 {int(lock_wait_sec)} 秒），请稍后重试",
+                retryable=True,
+            )
+
         context = None
         try:
             async with async_playwright() as pw:
@@ -248,11 +335,15 @@ class WebPlaywrightAdapter(BaseAdapter):
                         continue
 
                 if input_loc is None:
+                    tried_sels = ", ".join(spec["input_selectors"][:4])
                     return ExecuteResult(
                         ok=False,
                         output="",
                         latency_ms=max(1, int((time.perf_counter() - started) * 1000)),
-                        error_message=f"未在 {spec['name']} 页面找到对话框（可能尚未登录账号），请先在该持久化浏览器窗口中完成登录",
+                        error_message=(
+                            f"未在 {spec['name']} 页面匹配到输入框（已尝试 input_selectors: {tried_sels}）。"
+                            f"若尚未登录请在弹出窗口完成登录；若网站前端改版，可在数据目录 web_selectors.json 中热更新选择器"
+                        ),
                         retryable=False,
                     )
 
@@ -358,6 +449,8 @@ class WebPlaywrightAdapter(BaseAdapter):
         finally:
             if context is not None:
                 try:
-                    await context.close()
+                    await asyncio.wait_for(context.close(), timeout=8.0)
                 except Exception:
                     pass
+            if profile_lock.locked():
+                profile_lock.release()

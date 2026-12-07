@@ -104,6 +104,9 @@ async def export_task_markdown(task_id: str, request: Request) -> PlainTextRespo
     detail = orch.get_task_detail(task_id)
     if not detail:
         raise HTTPException(status_code=404, detail="找不到对应的历史问题记录")
+    stats = detail.get("stats") or {}
+    total_ms = int(stats.get("total_duration_ms") or 0)
+    total_sec_str = f"{total_ms / 1000:.2f} 秒" if total_ms > 0 else "—"
     lines = [
         f"# 历史问题与成果档案 · {task_id}",
         "",
@@ -111,14 +114,36 @@ async def export_task_markdown(task_id: str, request: Request) -> PlainTextRespo
         f"- **更新时间**：{detail.get('updated_at', '')}",
         f"- **原始问题**：{detail.get('original_prompt', '')}",
         f"- **核心摘要**：{detail.get('summary', '')}",
-        "",
-        "---",
-        "",
-        "## 最终成果",
-        "",
-        str(detail.get("deliverable") or "（暂无正文成果）"),
+        f"- **总耗时**：{total_sec_str}（顶班 {stats.get('fallback_count', 0)} 次 / 重试或打回 {stats.get('retry_count', 0)} 次 / 超时跳过 {stats.get('auto_skip_count', 0)} 次）",
         "",
     ]
+    step_timings = stats.get("step_timings") or []
+    if step_timings:
+        lines.extend(
+            [
+                "## 执行耗时简表",
+                "",
+                "| 步骤 | 岗位角色 | 实际执行工具 | 耗时 |",
+                "| :---: | :--- | :--- | :---: |",
+            ]
+        )
+        for st_t in step_timings:
+            d_ms = int(st_t.get("duration_ms") or 0)
+            d_str = f"{d_ms / 1000:.2f}s" if d_ms > 0 else "—"
+            lines.append(
+                f"| 第 {st_t.get('step_order', '')} 步 | {st_t.get('role_name', '')} | {st_t.get('agent_name', '')} | {d_str} |"
+            )
+        lines.append("")
+    lines.extend(
+        [
+            "---",
+            "",
+            "## 最终成果",
+            "",
+            str(detail.get("deliverable") or "（暂无正文成果）"),
+            "",
+        ]
+    )
     steps = detail.get("step_results") or []
     if steps:
         lines.extend(["---", "", "## 各步骤交接记录", ""])

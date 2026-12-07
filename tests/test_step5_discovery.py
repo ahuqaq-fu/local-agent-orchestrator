@@ -40,11 +40,12 @@ class Step5DiscoveryAndBatchCenterTests(unittest.IsolatedAsyncioTestCase):
         return m.group(1)
 
     async def test_1_cmd_short_command_resolution_and_execution(self) -> None:
-        """验证 .cmd 短命令自动解析并通过 cmd.exe /d /c 安全执行（含 {prompt} 替换）。"""
+        """验证 .cmd 短命令自动解析并通过 cmd.exe /d /c + 强制 stdin 安全执行（杜绝命令行元字符注入）。"""
         bin_dir = self.tmp_dir / "fake_npm"
         bin_dir.mkdir(parents=True, exist_ok=True)
         cmd_file = bin_dir / "mockcli.cmd"
-        cmd_file.write_text("@echo off\r\necho MOCK_CMD_OK %*\r\n", encoding="utf-8")
+        # 从 stdin 读取提示词并原样回显，同时校验 argv 中未拼入动态 prompt
+        cmd_file.write_text("@echo off\r\necho MOCK_CMD_OK\r\nmore\r\n", encoding="utf-8")
 
         resolved = resolve_cli_executable("mockcli", extra_dirs=[bin_dir])
         self.assertIsNotNone(resolved)
@@ -60,10 +61,10 @@ class Step5DiscoveryAndBatchCenterTests(unittest.IsolatedAsyncioTestCase):
                     "timeout_sec": 15,
                 }
             )
-            res = await adapter.execute("", "HELLO_PIPELINE")
+            res = await adapter.execute("", "HELLO_PIPELINE & echo SAFE_LITERAL")
             self.assertTrue(res.ok, res.error_message)
             self.assertIn("MOCK_CMD_OK", res.output)
-            self.assertIn("HELLO_PIPELINE", res.output)
+            self.assertIn("HELLO_PIPELINE & echo SAFE_LITERAL", res.output)
         finally:
             os.environ["PATH"] = old_path
 

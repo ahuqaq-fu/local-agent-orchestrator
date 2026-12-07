@@ -302,12 +302,13 @@ class CliMcpAdapter(BaseAdapter):
 
             has_placeholder = any(("{prompt}" in a or "{system_prompt}" in a) for a in raw_args)
             is_win_batch = sys.platform == "win32" and resolved.suffix.lower() in (".cmd", ".bat")
-            prompt_unsafe_for_cmd = ("\n" in combined_prompt) or ("\r" in combined_prompt) or (len(combined_prompt) > 900)
             exec_args: list[str] = []
             stdin_payload: str | None = None
 
-            if has_placeholder and is_win_batch and prompt_unsafe_for_cmd:
-                # Windows .cmd/.bat 通过 cmd.exe 传参遇到换行符会直接截断后面的用户需求；自动改走完整 stdin 通道
+            if is_win_batch:
+                # 安全铁律：Windows .cmd/.bat 经由 cmd.exe /d /c 启动，无论提示词长短或是否含换行，
+                # 严禁将动态用户输入拼入命令行参数（防止 & | > < ^ %VAR% 命令注入与环境变量泄露），
+                # 一律强制剥离占位符参数并走完整的 stdin 通道。
                 skip_prev_flag = {"-p", "--prompt", "--print"}
                 for a in raw_args:
                     if "{prompt}" in a or "{system_prompt}" in a:
@@ -320,7 +321,7 @@ class CliMcpAdapter(BaseAdapter):
                 for a in raw_args:
                     replaced = a.replace("{system_prompt}", system_prompt).replace("{prompt}", combined_prompt)
                     exec_args.append(replaced)
-            elif input_mode == "arg" and not (is_win_batch and prompt_unsafe_for_cmd):
+            elif input_mode == "arg":
                 exec_args = [*raw_args, combined_prompt]
             else:
                 # 默认 stdin 模式（兼容 Antigravity CLI / Gemini CLI / 本地 Python 脚本，不受命令行长度限制）

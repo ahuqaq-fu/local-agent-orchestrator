@@ -161,6 +161,7 @@ class WorkflowSlotItem(BaseModel):
     require_approval: bool = Field(default=False, description="完成后是否弹窗询问并等待手机确认放行")
     ask_popup: bool | None = Field(default=None, description="节点到达卡点时是否向手机推送 3 按钮弹窗询问")
     timeout_skip_sec: int = Field(default=180, ge=0, le=3600, description="超时自动跳过秒数（0 表示仅手动不自动跳过）")
+    enabled: bool = Field(default=True, description="是否启用本步骤（关闭后流水线自动跳过本步向后接力）")
 
 
 class WorkflowSlotResponse(BaseModel):
@@ -174,6 +175,7 @@ class WorkflowSlotResponse(BaseModel):
     require_approval: bool = False
     ask_popup: bool = False
     timeout_skip_sec: int = 180
+    enabled: bool = True
     updated_at: str
 
 
@@ -228,6 +230,7 @@ class TaskDetailResponse(BaseModel):
     revisions_used: int = 0
     step_results: list[dict[str, Any]] = Field(default_factory=list)
     logs: list[ExecutionLogResponse] = Field(default_factory=list)
+    stats: dict[str, Any] = Field(default_factory=dict)
     envelope: dict[str, Any] = Field(default_factory=dict)
     updated_at: str
 
@@ -244,6 +247,7 @@ class TaskSummaryItem(BaseModel):
     extra_input: str = ""
     summary: str = ""
     deliverable_preview: str = ""
+    total_duration_ms: int = 0
     updated_at: str
 
 

@@ -1,55 +1,33 @@
-# mobirail 检查包（供他人/AI 诊断软件问题）
+# mobirail 环境与运行体检包
 
-用途：让别人在**自己的电脑**上运行一个只读脚本，生成脱敏诊断数据；把数据交给 AI，由 AI 按提示词定位软件问题。
+用途：一键只读排查 **mobirail** 的服务进程、端口占用、SQLite 数据库完整性、动态 PIN 与 `ntfy` 手机遥控连通性、本地 AI / CLI / Playwright 可用性，并自动导出**全脱敏**诊断报告（JSON + Markdown + 打包 ZIP）。
 
-包内文件：
+## 包内文件
 
-- `collect_diagnostics.py`：**诊断采集器**（主入口），自动发现安装目录、生成脱敏 JSON + Markdown 摘要。
-- `check_mobirail.py`：完整性核对器，核对安装版与源码哈希、6 项特性源码证据、健康接口；采集器会复用它的证据检查逻辑。
-- `check_config.json`：安装目录、文件清单、特性证据与健康地址配置。
-- `AI_ANALYSIS_PROMPT.md`：给 AI 的诊断提示词与常见现象对照表。
-- `README.md`：本说明。
+- `一键体检.bat`：**双击直接运行**（推荐），自动生成报告并打开 `reports\` 文件夹。
+- `collect_diagnostics.py`：核心体检与诊断采集器（仅用 Python 标准库，零外部依赖，支持 Python 3.9+）。
+- `check_mobirail.py`：文件哈希与源码特性核对器。
+- `check_config.json`：检查项清单与配置。
+- `AI_ANALYSIS_PROMPT.md`：附带的 AI 诊断提示词，可连同报告一起发给 AI 定位故障。
 
-仅使用 Python 标准库，无需安装依赖；适用于 Python 3.9+。
+## 使用方法
 
-## 被检查者怎么用
+### 方式一：双击一键体检（最简单）
+直接双击 **`一键体检.bat`**，等待几秒后：
+- 黑框内会直接显示 8 项体检结果（`[PASS]` / `[WARN]` / `[FAIL]`）与修复建议；
+- 自动在同目录 `reports\` 下生成 `mobirail-diagnostics.md`、`mobirail-diagnostics.json` 及打包好的 `mobirail-诊断报告-时间戳.zip`，并自动打开该文件夹。
 
+### 方式二：命令行运行（可选参数）
 ```powershell
-# 1. 在 mobirail 所在电脑上运行（默认自动发现安装目录与数据目录）
-python collect_diagnostics.py
+# 完整体检并打包脱敏报告 ZIP
+python collect_diagnostics.py --out-dir ".\reports" --zip
 
-# 2. 如需显式指定目录
-python collect_diagnostics.py `
-  --install-dir "E:\mobirail" `
-  --data-dir "$env:LOCALAPPDATA\LocalAgentOrchestrator\data" `
-  --repo-dir "E:\AntigravityWork\local-agent-orchestrator" `
-  --out-dir "C:\Users\hu\Desktop\mobirail-diag"
+# 纯离线体检（跳过外网 ntfy 连通性探测）
+python collect_diagnostics.py --out-dir ".\reports" --skip-network --zip
 ```
 
-输出两个文件：
+## 隐私与安全承诺
 
-- `mobirail-diagnostics.json`：结构化数据
-- `mobirail-diagnostics.md`：人类可读摘要
-
-把这两个文件 + `AI_ANALYSIS_PROMPT.md` 发给 AI 即可。**不要**发送 `pipeline.db`、`.dsh_security.json`、`.vault_fallback.json` 或原始日志。
-
-## AI 怎么用
-
-打开 `AI_ANALYSIS_PROMPT.md`，复制其中的提示词，连同上面两个诊断文件一起提交给 AI。
-
-## 隐私与安全
-
-采集器只读文件与本机健康接口，不修改文件、不停止进程。以下信息**不会**出现在输出中：
-
-- PIN 值、令牌、API Key、密码（疑似敏感键值统一掩码为 `<redacted>` / `<redacted-token>`）
-- 任务正文、历史提问内容
-- 配置值（只列 `user_settings` 的键名与「PIN 是否已设置」这一状态）
-
-## 开发者自检
-
-```powershell
-python check_mobirail.py --install-dir "E:\mobirail" --repo-dir "E:\AntigravityWork\local-agent-orchestrator"
-python collect_diagnostics.py --repo-dir "E:\AntigravityWork\local-agent-orchestrator" --out-dir "C:\temp\mobirail-check"
-```
-
-两个脚本退出码 `0` 表示全部通过，`1` 表示存在未通过项。
+只读检测，不修改任何数据、不停止运行中的 `mobirail.exe`：
+- **绝不导出**个人 PIN、API Key、令牌、密码、完整私密 `ntfy` 频道名、任务正文或历史提问内容；
+- 所有疑似敏感键值自动脱敏为 `<redacted>` / `<redacted-token>`。

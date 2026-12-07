@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import io
 import json
 import logging
@@ -201,6 +202,7 @@ class NtfyService:
         self._last_sse_id: str = ""
         self._last_command_feedback: dict[str, Any] | None = None
         self._intercepted_count: int = 0
+        self._action_tokens: dict[str, dict[str, Any]] = {}
 
     def _new_topics(self) -> tuple[str, str]:
         out_topic = f"dsh-out-{secrets.token_urlsafe(18)}"
@@ -310,16 +312,13 @@ class NtfyService:
         self.db.set_user_setting("remote_pin", clean)
         self.db.set_user_setting("pin_fail_count", "0")
         self.db.set_user_setting("pin_locked_until", "0")
+        # 修改 PIN 后旧按钮一次性令牌立即作废
+        self._action_tokens.clear()
         return clean
 
     def _record_pin_failure(self, *, now_ts: float | None = None) -> tuple[int, bool]:
         now = time.time() if now_ts is None else float(now_ts)
-        raw_fails = self.db.get_user_setting("pin_fail_count", "0") or "0"
-        try:
-            fails = int(raw_fails) + 1
-        except ValueError:
-            fails = 1
-        self.db.set_user_setting("pin_fail_count", str(fails))
+        fails = self.db.increment_user_setting("pin_fail_count", 1)
         triggered_lock = False
         if fails >= PIN_MAX_FAILURES:
             self.db.set_user_setting("pin_locked_until", str(now + PIN_LOCKOUT_SECONDS))
@@ -330,8 +329,65 @@ class NtfyService:
         self.db.set_user_setting("pin_fail_count", "0")
         self.db.set_user_setting("pin_locked_until", "0")
 
+    def _prune_action_tokens(self, now_ts: float | None = None) -> None:
+        now = time.time() if now_ts is None else float(now_ts)
+        expired = [tok for tok, meta in self._action_tokens.items() if float(meta.get("expires_at", 0)) <= now]
+        for tok in expired:
+            self._action_tokens.pop(tok, None)
+        if len(self._action_tokens) > 300:
+            oldest = sorted(self._action_tokens.items(), key=lambda item: float(item[1].get("expires_at", 0)))
+            for tok, _ in oldest[: len(self._action_tokens) - 300]:
+                self._action_tokens.pop(tok, None)
+
+    def _issue_action_token(self, *, cmd_word: str, group_id: str, now_ts: float | None = None) -> str:
+        now = time.time() if now_ts is None else float(now_ts)
+        self._prune_action_tokens(now)
+        token = f"act_{secrets.token_urlsafe(12)}"
+        self._action_tokens[token] = {
+            "cmd": str(cmd_word).strip(),
+            "group_id": group_id,
+            "expires_at": now + COMMAND_TTL_SECONDS,
+        }
+        return token
+
+    def verify_and_consume_action_token(self, raw_msg: str, *, now_ts: float | None = None) -> tuple[bool, str]:
+        """校验并一次性消费通知按钮颁发的一次性动作令牌（恒定时间比较、绑定指定指令、消费后同组失效）。"""
+        now = time.time() if now_ts is None else float(now_ts)
+        self._prune_action_tokens(now)
+        text = str(raw_msg or "").strip()
+        if not text or not self._action_tokens:
+            return False, ""
+        parts = text.split(None, 1)
+        cand_tok = parts[0] if parts else ""
+        if not cand_tok.startswith("act_"):
+            return False, ""
+        cand_bytes = cand_tok.encode("utf-8")
+        matched_tok: str | None = None
+        for stored_tok in list(self._action_tokens.keys()):
+            if hmac.compare_digest(cand_bytes, stored_tok.encode("utf-8")) and matched_tok is None:
+                matched_tok = stored_tok
+        if matched_tok is None:
+            return False, ""
+        meta = self._action_tokens.get(matched_tok) or {}
+        expected_cmd = str(meta.get("cmd") or "").strip()
+        supplied_cmd = parts[1].strip() if len(parts) > 1 else ""
+        if supplied_cmd and supplied_cmd != expected_cmd:
+            return False, ""
+        group_id = meta.get("group_id")
+        if group_id:
+            for tok in [t for t, m in self._action_tokens.items() if m.get("group_id") == group_id]:
+                self._action_tokens.pop(tok, None)
+        else:
+            self._action_tokens.pop(matched_tok, None)
+        return True, expected_cmd
+
     def verify_and_clean_pin(self, raw_msg: str) -> tuple[bool, str]:
-        """校验消息任意位置是否包含用户当前有效 PIN 码，通过后仅剔除一次 PIN 并清理多余空格。"""
+        """
+        校验消息任意位置是否包含作为独立词元出现的用户当前有效 PIN 码：
+        - 按空白及中英文标点分词，拒绝数字/字母长串内部的弱子串误匹配（如订单号 2026739100）；
+        - 全量扫描并使用 hmac.compare_digest 恒定时间比较；
+        - 校验通过后仅剔除一次匹配词元并规范化空格。
+        """
         lock_state = self.get_pin_lock_state()
         if not lock_state["pin_configured"] or lock_state["pin_locked"]:
             return False, ""
@@ -339,14 +395,38 @@ class NtfyService:
         text = str(raw_msg or "").strip()
         if not current_pin or not text:
             return False, ""
-        if current_pin in text:
-            cleaned = text.replace(current_pin, "", 1).strip()
-            cleaned = " ".join(cleaned.split())
-            return True, cleaned
-        return False, ""
+
+        pin_bytes = current_pin.encode("utf-8")
+        segments = re.split(r"([\s,，。；;：:！!？?()（）\[\]【】]+)", text)
+        match_idx = -1
+        for idx in range(0, len(segments), 2):
+            token = segments[idx]
+            if hmac.compare_digest(token.encode("utf-8"), pin_bytes) and match_idx < 0:
+                match_idx = idx
+        if match_idx < 0:
+            return False, ""
+
+        segments[match_idx] = ""
+        cleaned = "".join(segments).strip()
+        cleaned = " ".join(cleaned.split())
+        return True, cleaned
+
+    def get_public_status(self) -> dict[str, Any]:
+        """仅返回脱敏后的运行状态与 PIN 安全状态（不含明文 PIN 与完整私有频道 URL）。"""
+        pin_lock = self.get_pin_lock_state()
+        return {
+            "enabled": bool(self._config.get("enabled", True)),
+            "out_topic_masked": _mask_topic(self._config["out_topic"]),
+            "in_topic_masked": _mask_topic(self._config["in_topic"]),
+            **pin_lock,
+            "listener_running": bool(self._listener_task and not self._listener_task.done()),
+            "listener_connected": self._listener_connected,
+            "listener_error": self._listener_error,
+            "intercepted_count": self._intercepted_count,
+        }
 
     def get_pairing_info(self) -> dict[str, Any]:
-        """返回双模式配对链接、手机发指令频道链接、纯本地高清二维码、远程 PIN 安全状态及监听状态。"""
+        """返回双模式配对链接、纯本地高清二维码、脱敏 PIN 安全状态及监听状态（严禁返回明文 remote_pin）。"""
         server_url = self._config["server_url"].rstrip("/")
         out_topic = self._config["out_topic"]
         in_topic = self._config["in_topic"]
@@ -360,6 +440,7 @@ class NtfyService:
         in_https_url = f"{server_url}/{in_topic}"
         in_deep_link = f"ntfy://{host_without_scheme}/{in_topic}?display=AI发令频道"
         pin_lock = self.get_pin_lock_state()
+        pin_len = len(self.get_remote_pin())
 
         return {
             "enabled": bool(self._config.get("enabled", True)),
@@ -375,7 +456,7 @@ class NtfyService:
             "in_https_url": in_https_url,
             "in_deep_link": in_deep_link,
             "in_qr": generate_offline_qr_data_url(in_https_url),
-            "remote_pin": self.get_remote_pin(),
+            "remote_pin_masked": ("•" * pin_len) if pin_len else "",
             **pin_lock,
             "listener_running": bool(self._listener_task and not self._listener_task.done()),
             "listener_connected": self._listener_connected,
@@ -432,11 +513,11 @@ class NtfyService:
     ) -> list[dict[str, Any]]:
         """
         根据当前场景动态组装最多 3 个 http 动作按钮（前 2 个最相关 + 第 3 个固定为「跳过」）：
-        - 实时读取使用者当前设定的 PIN 码拼入 body；
+        - 未设定个人 PIN 时拒绝生成可执行按钮；
+        - 为防止外发通知暴露用户永久 PIN，按钮请求体使用 15 分钟有效、绑定单条指令的一次性动作令牌（act_...）；
         - 统一开启 clear=True（点击即消）与 UTF-8 编码，兼容全平台 iOS/Android ntfy 客户端。
         """
-        current_pin = self.get_remote_pin()
-        if not current_pin:
+        if not self.is_pin_configured():
             # 零硬编码安全锁定：未设定 PIN 时不生成可执行按钮，防止裸奔遥控
             return []
 
@@ -448,8 +529,10 @@ class NtfyService:
         else:
             raw_buttons = list(SCENE_BUTTON_MAP.get(scene, SCENE_BUTTON_MAP["checkpoint_mid"]))[:3]
 
+        group_id = uuid.uuid4().hex[:12]
         actions: list[dict[str, Any]] = []
         for label, cmd_word in raw_buttons:
+            act_token = self._issue_action_token(cmd_word=cmd_word, group_id=group_id)
             actions.append(
                 {
                     "action": "http",
@@ -457,7 +540,7 @@ class NtfyService:
                     "url": in_url,
                     "method": "POST",
                     "headers": {"Content-Type": "text/plain; charset=utf-8"},
-                    "body": f"{current_pin} {cmd_word}",
+                    "body": f"{act_token} {cmd_word}",
                     "clear": True,
                 }
             )
@@ -672,6 +755,50 @@ class NtfyService:
                 "message": "指令已超过 15 分钟有效期，已安全丢弃",
             }
 
+        # 安全铁律：JSON 控制分支与文本分支统一强校验 PIN / 一次性动作令牌，杜绝无 PIN 绕过
+        lock_state = self.get_pin_lock_state(now_ts=current_ts)
+        if not lock_state["pin_configured"]:
+            self._intercepted_count += 1
+            return {
+                "accepted": False,
+                "reason": "pin_not_configured",
+                "message": "安全锁定：尚未在桌面端设定个人 PIN 码，已拒绝 JSON 远程控制指令",
+            }
+        if lock_state["pin_locked"]:
+            self._intercepted_count += 1
+            return {
+                "accepted": False,
+                "reason": "pin_locked",
+                "remaining_sec": lock_state["pin_lock_remaining_sec"],
+                "message": f"防爆破安全锁定中（剩余 {lock_state['pin_lock_remaining_sec']} 秒）",
+            }
+        if self.db.has_ntfy_cmd(cmd_id):
+            return {
+                "accepted": False,
+                "reason": "duplicate",
+                "cmd_id": cmd_id,
+                "message": "重复指令已自动拦截（幂等防重放）",
+            }
+
+        supplied_pin = str(data.get("pin") or "").strip()
+        supplied_token = str(data.get("action_token") or "").strip()
+        auth_ok = False
+        if supplied_token:
+            ok_tok, _ = self.verify_and_consume_action_token(f"{supplied_token} {action}", now_ts=current_ts)
+            auth_ok = ok_tok
+        if not auth_ok and supplied_pin:
+            auth_ok = hmac.compare_digest(supplied_pin.encode("utf-8"), self.get_remote_pin().encode("utf-8"))
+        if not auth_ok:
+            self._intercepted_count += 1
+            fails, triggered_lock = self._record_pin_failure(now_ts=current_ts)
+            return {
+                "accepted": False,
+                "reason": "pin_locked" if triggered_lock else "invalid_pin",
+                "fail_count": fails,
+                "message": "安全拦截：JSON 控制指令缺少有效 PIN 或动作令牌",
+            }
+        self._reset_pin_failures()
+
         # 原子写入 ntfy_cmd_history：若已存在（重放）直接丢弃
         is_new = self.db.record_ntfy_cmd_if_new(cmd_id, action)
         if not is_new:
@@ -734,7 +861,14 @@ class NtfyService:
                 "message": f"防爆破安全锁定中（剩余 {lock_state['pin_lock_remaining_sec']} 秒），请稍后再试或在桌面端重设 PIN",
             }
 
-        ok_pin, clean_text = self.verify_and_clean_pin(raw_msg)
+        if message_id:
+            pre_cmd_id = f"txt_{message_id}"
+            if self.db.has_ntfy_cmd(pre_cmd_id):
+                return {"accepted": False, "reason": "duplicate", "cmd_id": pre_cmd_id, "message": "重复远程指令已拦截"}
+
+        ok_pin, clean_text = self.verify_and_consume_action_token(raw_msg)
+        if not ok_pin:
+            ok_pin, clean_text = self.verify_and_clean_pin(raw_msg)
         if not ok_pin:
             self._intercepted_count += 1
             fails, triggered_lock = self._record_pin_failure()

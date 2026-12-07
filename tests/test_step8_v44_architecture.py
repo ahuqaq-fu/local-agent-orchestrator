@@ -106,9 +106,10 @@ class Step8V44ArchitectureTests(unittest.IsolatedAsyncioTestCase):
             token = await self._get_token(client)
             headers = {"X-DSH-Token": token}
 
-            # 1) 首次启动未设 PIN -> 安全锁定
+            # 1) 首次启动未设 PIN -> 安全锁定，且接口严禁返回明文 remote_pin
             info = (await client.get("/api/ntfy/pairing", headers=headers)).json()
-            self.assertEqual(info["remote_pin"], "")
+            self.assertNotIn("remote_pin", info)
+            self.assertEqual(info["remote_pin_masked"], "")
             self.assertFalse(info["pin_configured"])
             self.assertEqual(info["security_state"], "unconfigured")
 
@@ -226,14 +227,15 @@ class Step8V44ArchitectureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["status"], "completed")
         self.assertEqual(adapter.calls, 2)
 
-        # 验证卡点弹窗推送了动态 3 按钮（前 2 个场景动作 + 第 3 个固定「跳过」，clear=True，含当前 PIN）
+        # 验证卡点弹窗推送了动态 3 按钮（前 2 个场景动作 + 第 3 个固定「跳过」，clear=True，使用一次性令牌不泄露永久 PIN）
         popup_msgs = [p for _u, p in self.pushed_notifications if "等待确认" in p.get("title", "")]
         self.assertGreaterEqual(len(popup_msgs), 1)
         actions = popup_msgs[0].get("actions") or []
         self.assertEqual(len(actions), 3)
         self.assertEqual(actions[2]["label"], "跳过")
         self.assertTrue(all(a.get("clear") is True for a in actions))
-        self.assertTrue(all("v6T2k" in a.get("body", "") for a in actions))
+        self.assertTrue(all("v6T2k" not in a.get("body", "") for a in actions))
+        self.assertTrue(all(a.get("body", "").startswith("act_") for a in actions))
         # 验证自动跳过日志已记录
         self.assertTrue(any(l["status"] == "auto_skipped" for l in detail["logs"]))
 
@@ -427,6 +429,216 @@ class Step8V44ArchitectureTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(r_del.json()["ok"])
             r_after = await client.get(f"/api/tasks/{tid}", headers=headers)
             self.assertEqual(r_after.status_code, 404)
+
+    async def test_5_security_hardening_cmd_injection_and_ntfy_auth(self) -> None:
+        """安全回归测试：防 Windows .cmd 短参注入、防接口泄露明文 PIN、防弱子串绕过与按钮一次性令牌防重放。"""
+        from app.adapters.cli_mcp import CliMcpAdapter
+
+        # 1) Windows .cmd 短单行提示词含 & / %VAR% 元字符，严禁拼入 argv，一律走 stdin
+        dummy_cmd = self.data_dir / "echo_stdin.cmd"
+        dummy_cmd.write_text("@echo off\r\nmore\r\n", encoding="utf-8")
+        captured: dict[str, Any] = {}
+
+        class _CaptureCliAdapter(CliMcpAdapter):
+            async def _run_exec(self, argv, timeout_sec, *, stdin_text=None, max_out_len=260, env=None):
+                captured["argv"] = list(argv)
+                captured["stdin"] = stdin_text
+                return 0, "ok", ""
+
+        cli = _CaptureCliAdapter(
+            {
+                "command_path": str(dummy_cmd),
+                "args": ["-p", "{prompt}", "--output", "text"],
+                "input_mode": "arg",
+            }
+        )
+        res = await cli.execute("", "帮我查下 & calc.exe %APPDATA%")
+        self.assertTrue(res.ok)
+        if sys.platform == "win32":
+            self.assertNotIn("calc.exe", " ".join(captured["argv"]))
+            self.assertNotIn("%APPDATA%", " ".join(captured["argv"]))
+            self.assertNotIn("-p", captured["argv"])
+            self.assertIn("calc.exe", captured["stdin"] or "")
+
+        # 2) ntfy 弱子串绕过拦截 + 独立词元放行 + 一次性按钮令牌防重放与防篡改
+        app = create_app(
+            data_dir=self.data_dir,
+            enable_ntfy_listener=False,
+            ntfy_http_sender=self._fake_sender,
+        )
+        ntfy = app.state.ntfy
+        ntfy.set_remote_pin("k9Q4x")
+
+        # 2a) 接口脱敏检查
+        pairing = ntfy.get_pairing_info()
+        self.assertNotIn("remote_pin", pairing)
+        self.assertTrue(pairing["pin_configured"])
+        pub = ntfy.get_public_status()
+        self.assertNotIn("remote_pin", pub)
+        self.assertNotIn("in_topic", pub)
+        self.assertNotIn("in_https_url", pub)
+
+        # 2b) 弱子串匹配（夹在长串内部）必须被拒绝
+        ok_sub, _ = ntfy.verify_and_clean_pin("订单号2026k9Q4x99 状态")
+        self.assertFalse(ok_sub)
+        # 独立词元（任意位置，含中文标点）必须通过
+        ok_tok, cleaned = ntfy.verify_and_clean_pin("按这个改：k9Q4x 把标题改短")
+        self.assertTrue(ok_tok)
+        self.assertNotIn("k9Q4x", cleaned)
+        self.assertIn("把标题改短", cleaned)
+
+        # 2c) 外发按钮不泄露永久 PIN，支持一次性消费，拒绝重放、拒绝篡改指令、改 PIN 后失效
+        actions = ntfy.build_scene_actions(scene="checkpoint_mid", in_url="https://ntfy.sh/in_test")
+        self.assertEqual(len(actions), 3)
+        for act in actions:
+            self.assertNotIn("k9Q4x", act["body"])
+            self.assertTrue(act["body"].startswith("act_"))
+
+        # 篡改绑定指令（把「跳过」令牌拿去发「停止」）必须拒绝
+        skip_body = actions[2]["body"]
+        skip_tok = skip_body.split()[0]
+        ok_tamper, _ = ntfy.verify_and_consume_action_token(f"{skip_tok} 停止")
+        self.assertFalse(ok_tamper)
+
+        # 合法一次性点击通过
+        ok_once, cmd_once = ntfy.verify_and_consume_action_token(skip_body)
+        self.assertTrue(ok_once)
+        self.assertEqual(cmd_once, "跳过")
+
+        # 重放同一按钮或点击同组兄弟按钮均拒绝
+        ok_replay, _ = ntfy.verify_and_consume_action_token(skip_body)
+        self.assertFalse(ok_replay)
+        ok_sibling, _ = ntfy.verify_and_consume_action_token(actions[0]["body"])
+        self.assertFalse(ok_sibling)
+
+        # 重新生成按钮后修改 PIN -> 旧按钮令牌全部失效
+        actions2 = ntfy.build_scene_actions(scene="checkpoint_final", in_url="https://ntfy.sh/in_test")
+        ntfy.set_remote_pin("p2M7w")
+        ok_after_rotate, _ = ntfy.verify_and_consume_action_token(actions2[0]["body"])
+        self.assertFalse(ok_after_rotate)
+
+        # 3) JSON 分支严禁无 PIN 绕过；原子计数递增；DPAPI 降级密钥加密；定向 #task_id 与追加截断
+        import json as _json
+        import time as _time
+
+        now_ts = int(_time.time())
+        r_no_pin = await ntfy.process_incoming_command(
+            {"cmd_id": "json_bypass_01", "action": "stop", "task_id": "t1", "ts": now_ts}
+        )
+        self.assertFalse(r_no_pin["accepted"])
+        self.assertEqual(r_no_pin["reason"], "invalid_pin")
+
+        r_with_pin = await ntfy.process_incoming_command(
+            {"cmd_id": "json_ok_01", "action": "stop", "task_id": "t1", "ts": now_ts, "pin": "p2M7w"}
+        )
+        self.assertTrue(r_with_pin["accepted"])
+
+        # 原子递增测试
+        v1 = app.state.db.increment_user_setting("test_atomic_cnt", 1)
+        v2 = app.state.db.increment_user_setting("test_atomic_cnt", 1)
+        self.assertEqual((v1, v2), (1, 2))
+
+        # DPAPI 降级存储测试（Windows 下应走 dpapi scheme 且能无损解密）
+        from app.security import SecurityManager
+
+        sec = SecurityManager(self.data_dir, force_fallback_vault=True)
+        sec.set_secret("ref_dpapi_test", "sk-secret-value-12345")
+        self.assertEqual(sec.get_secret("ref_dpapi_test"), "sk-secret-value-12345")
+        if sys.platform == "win32":
+            raw_vault = _json.loads((self.data_dir / ".vault_fallback.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw_vault["entries"]["ref_dpapi_test"]["scheme"], "dpapi")
+
+        # 定向 #task_id 解析与超长 append_extra 截断
+        parsed_tid = parse_remote_command("停止 #task_target99")
+        self.assertEqual(parsed_tid.action, "stop")
+        self.assertEqual(parsed_tid.target_task_id, "task_target99")
+
+        t_a = app.state.orchestrator.create_task(prompt="任务A")
+        t_b = app.state.orchestrator.create_task(prompt="任务B")
+        self.assertEqual(
+            app.state.orchestrator._find_target_task_id(explicit_hint=t_a["task_id"]),
+            t_a["task_id"],
+        )
+        long_cond = "超长约束" * 1000
+        await app.state.orchestrator.handle_remote_command(
+            parse_remote_command(f"补充要求：{t_b['task_id']} {long_cond}"),
+            cmd_id="cmd_long_extra",
+        )
+        b_detail = app.state.orchestrator.get_task_detail(t_b["task_id"])
+        self.assertLessEqual(len(b_detail["envelope"]["extra_input"]), 2100)
+
+    async def test_6_maturity_upgrades_selectors_stats_update_and_slot_toggle(self) -> None:
+        """验证第一阶段 4 项成熟度升级：web_selectors.json 热覆盖、任务耗时统计导出、检查更新接口与步骤启用开关。"""
+        import json as _json
+        from app.adapters.web_playwright import WebPlaywrightAdapter
+
+        # 1) web_selectors.json 热覆盖与失效回退
+        (self.data_dir / "web_selectors.json").write_text(
+            _json.dumps({"gemini": {"input_selectors": ["#custom-input", "textarea"]}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        wp = WebPlaywrightAdapter({"provider": "gemini"})
+        prov, spec = wp._resolve_provider(data_dir=self.data_dir)
+        self.assertEqual(prov, "gemini")
+        self.assertEqual(spec["input_selectors"][0], "#custom-input")
+
+        # 2) 步骤启用/跳过开关 + 任务耗时统计 + Markdown 导出统计简表 + 手动检查更新接口
+        adapter = _DummyStepAdapter({})
+        app = create_app(
+            data_dir=self.data_dir,
+            enable_ntfy_listener=False,
+            adapter_factory=lambda _a, _k: adapter,
+            ntfy_http_sender=self._fake_sender,
+        )
+        app.state.db.create_agent(
+            agent_id="agent_m6",
+            display_name="成熟度测试工具",
+            adapter_type="official_api",
+            endpoint_config={"base_url": "https://api.example.com/v1", "model_name": "m"},
+            capabilities=["text", "reasoning", "coding"],
+        )
+        app.state.db.replace_workflow_slots(
+            "default",
+            [
+                {
+                    "slot_id": "slot_on_1",
+                    "step_order": 1,
+                    "role_name": "需求分析员",
+                    "bound_agent_id": "agent_m6",
+                    "required_capabilities": ["reasoning"],
+                    "require_approval": False,
+                    "enabled": True,
+                },
+                {
+                    "slot_id": "slot_off_2",
+                    "step_order": 2,
+                    "role_name": "文案编辑员",
+                    "bound_agent_id": "agent_m6",
+                    "required_capabilities": ["text"],
+                    "require_approval": False,
+                    "enabled": False,
+                },
+            ],
+        )
+        rec = app.state.orchestrator.create_task(prompt="验证步骤跳过与统计简表")
+        detail = await app.state.orchestrator.run_task(rec["task_id"])
+        self.assertEqual(detail["status"], "completed")
+        self.assertEqual(adapter.calls, 1)  # 仅跑启用的第 1 步，自动跳过第 2 步
+        self.assertEqual(detail["stats"]["steps_executed"], 1)
+        self.assertEqual(detail["stats"]["disabled_skip_count"], 1)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:12450") as client:
+            token = await self._get_token(client)
+            headers = {"X-DSH-Token": token}
+            r_exp = await client.get(f"/api/tasks/{rec['task_id']}/export", headers=headers)
+            self.assertEqual(r_exp.status_code, 200)
+            self.assertIn("执行耗时简表", r_exp.text)
+            self.assertIn("总耗时", r_exp.text)
+
+            r_upd = await client.get("/api/system/check-update", headers=headers)
+            self.assertEqual(r_upd.status_code, 200)
+            self.assertEqual(r_upd.json()["current_version"], "1.0.0")
 
 
 if __name__ == "__main__":

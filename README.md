@@ -10,8 +10,6 @@
   https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/tag/v1.0.0
 - **标准安装版直链（推荐，双击安装）**：
   https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/download/v1.0.0/mobirail-Setup-v1.0.0.exe
-- **历史研发归档（1.0.0 之前演进汇总）**：
-  https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/tag/v0.9.0-beta
 
 > **数据保护**：所有历史问题、成果档案与用户配置默认保存在 `%LOCALAPPDATA%\LocalAgentOrchestrator\data\`，覆盖升级不会丢失数据。
 
