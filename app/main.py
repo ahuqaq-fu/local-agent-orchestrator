@@ -129,6 +129,8 @@ def create_app(
 
     app.state.orchestrator = orchestrator
     app.state.ntfy = ntfy_service
+    app.state.show_window_cb = None
+    app.state.quit_app_cb = None
 
     app.include_router(agents.router)
     app.include_router(system.router)
@@ -146,7 +148,19 @@ def create_app(
 
     @app.get("/health")
     async def health() -> dict[str, object]:
-        return {"ok": True, "host": HOST, "port": PORT}
+        return {"ok": True, "host": HOST, "port": PORT, "version": "1.0.0"}
+
+    @app.post("/internal/show-window")
+    async def internal_show_window() -> dict[str, object]:
+        """仅供本机单实例重复点击任务栏/桌面快捷方式时唤回后台挂活的主窗口。"""
+        cb = getattr(app.state, "show_window_cb", None)
+        if callable(cb):
+            try:
+                cb()
+                return {"ok": True, "shown": True}
+            except Exception as exc:
+                return {"ok": False, "shown": False, "message": str(exc)}
+        return {"ok": True, "shown": False}
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:

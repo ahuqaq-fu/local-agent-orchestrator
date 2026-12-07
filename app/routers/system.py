@@ -112,6 +112,17 @@ async def switch_dsh_coordinator(
     return snap
 
 
+@router.post("/quit")
+async def quit_desktop_app(request: Request) -> dict[str, Any]:
+    """彻底退出后台挂活引擎与托盘程序（点击窗口右上角关闭仅隐藏至托盘，此处用于显式彻底退出）。"""
+    cb = getattr(request.app.state, "quit_app_cb", None)
+    if callable(cb):
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.15, cb)
+        return {"ok": True, "message": "正在彻底退出流水线协同..."}
+    return {"ok": True, "message": "当前以非原生桌面窗口模式运行"}
+
+
 @router.get("/presets")
 async def get_presets() -> dict[str, Any]:
     return {

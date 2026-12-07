@@ -158,14 +158,33 @@
           <div class="pod-head">
             <div>
               <h3 class="pod-title">最终成果预览</h3>
-              <p class="pod-sub">验收无误后可直接复制或完工存档</p>
+              <p class="pod-sub">验收无误后可直接复制或导出 Markdown 存档</p>
             </div>
             <div class="head-actions">
               <button type="button" class="btn-neo btn-neo-soft btn-sm" id="plCopyDeliverableBtn">复制成果</button>
-              <button type="button" class="btn-neo btn-neo-mint btn-sm hidden" id="plArchiveBtn">完工存档</button>
+              <button type="button" class="btn-neo btn-neo-mint btn-sm hidden" id="plArchiveBtn">导出 .md</button>
             </div>
           </div>
           <div id="plDeliverableMarkdown" class="pl-md-preview">派发任务后，最终成果会以清晰排版展示在这里。</div>
+        </section>
+
+        <!-- 舱 5：历史问题与成果档案（持久化保留，跨 12 列） -->
+        <section class="neo-card pod-history pod-span-12" id="plHistoryPod" data-flip-id="pl-pod-history" aria-label="历史问题与成果档案">
+          <div class="pod-head">
+            <div class="pod-title-row">
+              <span class="neo-badge badge-violet">历史档案</span>
+              <h3 class="pod-title">保留的历史问题与成果</h3>
+              <span class="neo-badge badge-soft" id="plHistoryCountBadge">0 条</span>
+            </div>
+            <div class="head-actions">
+              <input type="search" id="plHistorySearch" class="neu-input neu-input-sm history-search-input" placeholder="搜索历史问题或成果关键词..." />
+              <button type="button" class="btn-neo btn-neo-soft btn-xs" id="plRefreshHistoryBtn">刷新</button>
+            </div>
+          </div>
+          <p class="pod-sub">所有提过的问题与成果均自动保存在本地 SQLite，关闭或重启不丢失；点击任意一条可随时回看完整成果或再次提问</p>
+          <div id="plHistoryList" class="history-list-grid">
+            <div class="scan-empty">暂无历史问题记录，发起第一个任务后将自动保留在这里。</div>
+          </div>
         </section>
 
         <!-- 默认折叠的底层黑匣子抽屉（跨 12 列） -->
@@ -399,6 +418,24 @@
             </div>
           </div>
         </section>
+
+        <!-- 历史问题与成果档案（开发者看板同步区，跨 12 列） -->
+        <section class="neo-card pod-history pod-span-12" id="devHistoryPod" data-flip-id="dev-pod-history" aria-label="开发者历史问题档案">
+          <div class="pod-head">
+            <div class="pod-title-row">
+              <span class="neo-badge badge-violet">历史档案</span>
+              <h2 class="pod-title">保留的历史问题与成果</h2>
+              <span class="neo-badge badge-soft" id="devHistoryCountBadge">0 条</span>
+            </div>
+            <div class="head-actions">
+              <input type="search" id="devHistorySearch" class="neu-input neu-input-sm history-search-input" placeholder="搜索历史问题或摘要..." />
+              <button type="button" class="btn-neo btn-neo-soft btn-xs" id="devRefreshHistoryBtn">刷新</button>
+            </div>
+          </div>
+          <div id="devHistoryList" class="history-list-grid">
+            <div class="scan-empty">暂无历史问题记录。</div>
+          </div>
+        </section>
       </div>
     </main>
   </div>
@@ -471,6 +508,15 @@
           </label>
         </div>
         <p class="hint-text" style="margin-top:8px">提示：任意界面下均可随时按 <strong>Ctrl + Shift + D</strong> 或点击右上角切换胶囊一键切换。</p>
+
+        <div class="settings-divider"></div>
+        <div class="settings-label">后台挂活与退出说明</div>
+        <p class="hint-text">
+          点击窗口右上角 <strong>×</strong> 不会彻底退出，程序会自动隐藏到右下角系统托盘持续挂活（保持手机远程遥控在线）。单击托盘图标或任务栏固定图标即可随时打开；如需彻底关闭后台引擎，请右键托盘选「彻底退出程序」或点击下方按钮：
+        </p>
+        <div style="display:flex;justify-content:flex-end;margin-top:6px">
+          <button type="button" class="btn-neo btn-neo-danger btn-xs" id="quitAppBtn">彻底退出后台引擎</button>
+        </div>
       </div>
     </div>
   </div>

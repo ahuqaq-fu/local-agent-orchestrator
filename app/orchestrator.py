@@ -1433,7 +1433,9 @@ class WorkflowOrchestrator:
                     "current_slot_id": row["current_slot_id"],
                     "author_agent": row["author_agent"],
                     "original_prompt": str(env.get("original_prompt") or ""),
+                    "extra_input": str(env.get("extra_input") or ""),
                     "summary": str(env.get("summary") or ""),
+                    "deliverable_preview": str(env.get("deliverable") or "")[:220],
                     "updated_at": row["updated_at"],
                 }
             )

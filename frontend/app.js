@@ -52,6 +52,8 @@
     pendingDeleteId: null,
     dragPayload: null,
     drawerSkillPath: "",
+    historyTasks: [],
+    historyQuery: "",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1574,37 +1576,214 @@
     box.scrollTop = box.scrollHeight;
   }
 
+  function applyTaskDetailToViews(data) {
+    if (!data) return;
+    state.activeTaskId = data.task_id;
+    state.activeTaskData = data;
+    if ($("liveTaskBadge")) {
+      $("liveTaskBadge").textContent = `${data.task_id} · status=${data.status} · v${data.version} · lock=${data.lock_state}${data.author_agent ? ` · author=${data.author_agent}` : ""}`;
+    }
+    updateHeroStatus(data.status);
+    renderTimeline(data.logs || []);
+    const output = data.deliverable || data.summary || "正在生成结果...";
+    state.latestDeliverable = data.deliverable || "";
+    if ($("liveTaskDeliverable")) $("liveTaskDeliverable").textContent = output;
+    if ($("devRawEnvelope")) {
+      $("devRawEnvelope").textContent = JSON.stringify(
+        { task_id: data.task_id, status: data.status, version: data.version, lock_state: data.lock_state, author_agent: data.author_agent, current_slot_id: data.current_slot_id, envelope: data.envelope || {} },
+        null,
+        2
+      );
+    }
+    renderPipelineView();
+    renderHistoryPanels();
+  }
+
   function startTaskPolling(taskId) {
     clearInterval(state.taskPollTimer);
+    loadHistoryTasks().catch(() => {});
     const poll = async () => {
       try {
         const data = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`);
-        state.activeTaskData = data;
-        $("liveTaskBadge").textContent = `${taskId} · status=${data.status} · v${data.version} · lock=${data.lock_state}${data.author_agent ? ` · author=${data.author_agent}` : ""}`;
-        updateHeroStatus(data.status);
-        renderTimeline(data.logs || []);
-        const output = data.deliverable || data.summary || "正在生成结果...";
-        state.latestDeliverable = data.deliverable || "";
-        $("liveTaskDeliverable").textContent = output;
-        if ($("devRawEnvelope")) {
-          $("devRawEnvelope").textContent = JSON.stringify(
-            { task_id: data.task_id, status: data.status, version: data.version, lock_state: data.lock_state, author_agent: data.author_agent, current_slot_id: data.current_slot_id, envelope: data.envelope || {} },
-            null,
-            2
-          );
-        }
-        renderPipelineView();
+        applyTaskDetailToViews(data);
         refreshDshStatus();
 
         if (["completed", "stopped", "failed"].includes(data.status)) {
           clearInterval(state.taskPollTimer);
           state.taskPollTimer = null;
           loadAgents().catch(() => {});
+          loadHistoryTasks().catch(() => {});
         }
       } catch {}
     };
     poll();
     state.taskPollTimer = setInterval(poll, 1100);
+  }
+
+  // -------- 保留历史问题与成果档案区（双视图同步 + 搜索 + 回看 + 再次提问 + 导出 .md + 删除） --------
+  function formatHistoryTime(isoStr) {
+    if (!isoStr) return "";
+    try {
+      const d = new Date(isoStr);
+      if (Number.isNaN(d.getTime())) return String(isoStr).slice(0, 16);
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    } catch {
+      return String(isoStr).slice(0, 16);
+    }
+  }
+
+  async function loadHistoryTasks() {
+    try {
+      const res = await apiFetch("/api/tasks?limit=80");
+      state.historyTasks = res.tasks || [];
+      renderHistoryPanels();
+    } catch {}
+  }
+
+  async function openHistoryTask(taskId) {
+    try {
+      const data = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+      applyTaskDetailToViews(data);
+      if (["running", "queued", "waiting_approval"].includes(data.status)) {
+        startTaskPolling(taskId);
+      }
+      const targetEl = state.viewMode === "pipeline" ? $("plDeliverableMarkdown") : $("liveTaskDeliverable");
+      if (targetEl && typeof targetEl.scrollIntoView === "function") {
+        targetEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+      showToast(`已载入历史问题 ${taskId} 的完整成果与日志`, "info", 2400);
+    } catch (err) {
+      showToast(`加载历史问题失败：${err.message}`, "error", 3600);
+    }
+  }
+
+  async function exportHistoryMarkdown(taskId) {
+    try {
+      const resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/export`, {
+        headers: { "X-DSH-Token": state.token },
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const md = await resp.text();
+      const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = `${taskId}_成果档案.md`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+      showToast(`已导出 ${taskId}_成果档案.md`, "success", 2600);
+    } catch (err) {
+      showToast(`导出失败：${err.message}`, "error", 3600);
+    }
+  }
+
+  function renderHistoryPanels() {
+    const q = (state.historyQuery || "").trim().toLowerCase();
+    const list = (state.historyTasks || []).filter((item) => {
+      if (!q) return true;
+      const hay = `${item.original_prompt || ""} ${item.summary || ""} ${item.deliverable_preview || ""} ${item.task_id || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    ["plHistoryCountBadge", "devHistoryCountBadge"].forEach((id) => {
+      if ($(id)) $(id).textContent = `${list.length} 条`;
+    });
+
+    const statusBadgeClass = (st) => {
+      if (st === "completed") return "badge-mint";
+      if (st === "waiting_approval") return "badge-sun";
+      if (st === "running" || st === "queued") return "badge-sky";
+      if (st === "failed" || st === "stopped") return "badge-coral";
+      return "badge-soft";
+    };
+
+    const html = !list.length
+      ? `<div class="scan-empty">${q ? "没有匹配该关键词的历史问题。" : "暂无历史问题记录，发起第一个任务后将自动永久保留在这里。"}</div>`
+      : list
+          .map((item) => {
+            const isActive = state.activeTaskId === item.task_id;
+            const statusText = CM.mapStatus(item.status);
+            const promptText = item.original_prompt || "（无题任务）";
+            const summaryText = item.summary || item.deliverable_preview || "点击「查看成果」展开详细内容";
+            const isBusy = ["running", "queued", "waiting_approval"].includes(item.status);
+            return `
+            <article class="history-item-card ${isActive ? "active" : ""}" data-history-id="${escHtml(item.task_id)}">
+              <div class="history-item-top">
+                <span class="neo-badge ${statusBadgeClass(item.status)}">${escHtml(statusText)}</span>
+                <span class="history-time">${escHtml(formatHistoryTime(item.updated_at))}</span>
+              </div>
+              <div class="history-item-prompt" title="${escHtml(promptText)}">${escHtml(promptText)}</div>
+              <div class="history-item-summary" title="${escHtml(summaryText)}">${escHtml(summaryText)}</div>
+              <div class="history-item-actions">
+                <button type="button" class="btn-neo btn-neo-sky btn-xs" data-hist-act="view" data-id="${escHtml(item.task_id)}">查看成果</button>
+                <button type="button" class="btn-neo btn-neo-soft btn-xs" data-hist-act="reuse" data-id="${escHtml(item.task_id)}">再次提问</button>
+                <button type="button" class="btn-neo btn-neo-mint btn-xs" data-hist-act="export" data-id="${escHtml(item.task_id)}">导出 .md</button>
+                <button type="button" class="btn-neo btn-neo-danger btn-xs" data-hist-act="delete" data-id="${escHtml(item.task_id)}" ${isBusy ? "disabled" : ""}>删除</button>
+              </div>
+            </article>`;
+          })
+          .join("");
+
+    ["plHistoryList", "devHistoryList"].forEach((containerId) => {
+      const box = $(containerId);
+      if (!box) return;
+      box.innerHTML = html;
+      box.querySelectorAll("[data-hist-act]").forEach((btn) => {
+        btn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const act = btn.dataset.histAct;
+          const tid = btn.dataset.id;
+          const item = (state.historyTasks || []).find((x) => x.task_id === tid);
+          if (!tid || !item) return;
+
+          if (act === "view") {
+            await openHistoryTask(tid);
+          } else if (act === "reuse") {
+            if ($("plPromptInput")) $("plPromptInput").value = item.original_prompt || "";
+            if ($("taskPromptInput")) $("taskPromptInput").value = item.original_prompt || "";
+            if ($("plExtraInput")) $("plExtraInput").value = item.extra_input || "";
+            if ($("taskExtraInput")) $("taskExtraInput").value = item.extra_input || "";
+            window.scrollTo({ top: 0, behavior: "smooth" });
+            showToast("已将历史问题回填至顶部需求框，可直接修改并再次派发", "success", 2800);
+          } else if (act === "export") {
+            await exportHistoryMarkdown(tid);
+          } else if (act === "delete") {
+            try {
+              await apiFetch(`/api/tasks/${encodeURIComponent(tid)}`, { method: "DELETE" });
+              state.historyTasks = state.historyTasks.filter((x) => x.task_id !== tid);
+              renderHistoryPanels();
+              showToast("该条历史记录已删除", "info", 2200);
+            } catch (err) {
+              showToast(`删除失败：${err.message}`, "error", 3600);
+            }
+          }
+        });
+      });
+    });
+  }
+
+  function initHistoryPanels() {
+    ["plHistorySearch", "devHistorySearch"].forEach((id) => {
+      const inp = $(id);
+      if (!inp) return;
+      inp.addEventListener("input", () => {
+        state.historyQuery = inp.value;
+        ["plHistorySearch", "devHistorySearch"].forEach((otherId) => {
+          if (otherId !== id && $(otherId)) $(otherId).value = inp.value;
+        });
+        renderHistoryPanels();
+      });
+    });
+    ["plRefreshHistoryBtn", "devRefreshHistoryBtn"].forEach((id) => {
+      if ($(id)) {
+        $(id).addEventListener("click", () => {
+          loadHistoryTasks().then(() => showToast("已刷新历史问题列表", "info", 1800));
+        });
+      }
+    });
   }
 
   // -------- 离线轻量 Markdown 渲染 --------
@@ -1864,7 +2043,23 @@
       $("taskPromptInput").value = prompt;
       $("runTaskBtn").click();
     });
-    $("plArchiveBtn").addEventListener("click", () => showToast("已完工存档！进度看板已自动写入本地数据目录", "success", 3200));
+    $("plArchiveBtn").addEventListener("click", () => {
+      if (state.activeTaskId) {
+        exportHistoryMarkdown(state.activeTaskId);
+      } else {
+        showToast("暂无可导出的任务成果", "info", 2400);
+      }
+    });
+    if ($("quitAppBtn")) {
+      $("quitAppBtn").addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/system/quit", { method: "POST" });
+          showToast("正在彻底退出后台引擎与系统托盘...", "info", 3000);
+        } catch (err) {
+          showToast(`退出请求失败：${err.message}`, "error", 3200);
+        }
+      });
+    }
   }
 
   // -------- 手机扫码遥控（含三模式二维码 + PIN 同步 + 远程任务自动接管） --------
@@ -2064,11 +2259,12 @@
     initDetailDrawer();
     initWorkbench();
     initCoordinatorSwitcher();
+    initHistoryPanels();
     initMobileRemoteModal();
     initViewModeAndSettings();
 
     try {
-      await Promise.all([loadSettings(), loadPresets(), loadWorkbenchData(), refreshNtfyPairing(), refreshDshStatus()]);
+      await Promise.all([loadSettings(), loadPresets(), loadWorkbenchData(), loadHistoryTasks(), refreshNtfyPairing(), refreshDshStatus()]);
       setInterval(() => {
         refreshDshStatus();
         apiFetch("/api/ntfy/pairing")

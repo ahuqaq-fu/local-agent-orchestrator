@@ -349,8 +349,84 @@ class Step8V44ArchitectureTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(needle, html)
         for needle in ("timeout_skip_sec", "ask_popup", "/api/ntfy/commands", "renderPinSecurityStatus"):
             self.assertIn(needle, js)
-        for needle in (".pin-security-badge", ".slot-timeout-box", ".cheatsheet-box"):
+        for needle in (".pin-security-badge", ".slot-timeout-box", ".cheatsheet-box", ".pod-history", ".history-item-card"):
             self.assertIn(needle, css)
+        for needle in ('id="plHistoryPod"', 'id="devHistoryPod"', 'id="plHistorySearch"', 'id="quitAppBtn"'):
+            self.assertIn(needle, html)
+        for needle in ("loadHistoryTasks", "openHistoryTask", "exportHistoryMarkdown", "/api/system/quit"):
+            self.assertIn(needle, js)
+        run_src = (PROJECT_ROOT / "run.py").read_text(encoding="utf-8")
+        self.assertIn("_NativeTrayController", run_src)
+        self.assertIn("window.events.closing", run_src)
+        self.assertIn("/internal/show-window", run_src)
+
+    async def test_5_history_panel_export_delete_and_tray_hooks(self) -> None:
+        """验证历史问题列表摘要字段、导出 Markdown、删除历史记录及后台托盘唤回/退出接口。"""
+        adapter = _DummyStepAdapter({})
+        app = create_app(
+            data_dir=self.data_dir,
+            enable_ntfy_listener=False,
+            adapter_factory=lambda _a, _k: adapter,
+            ntfy_http_sender=self._fake_sender,
+        )
+        shown = {"count": 0}
+        app.state.show_window_cb = lambda: shown.__setitem__("count", shown["count"] + 1)
+        app.state.db.create_agent(
+            agent_id="agent_hist",
+            display_name="历史测试AI",
+            adapter_type="official_api",
+            endpoint_config={"base_url": "https://api.example.com/v1", "model_name": "m"},
+            capabilities=["text", "reasoning", "coding"],
+        )
+        app.state.db.replace_workflow_slots(
+            "default",
+            [
+                {
+                    "slot_id": "slot_h1",
+                    "step_order": 1,
+                    "role_name": "工作实干家",
+                    "bound_agent_id": "agent_hist",
+                    "required_capabilities": ["text"],
+                    "skill_path": "skills_builtin/02_worker.md",
+                    "require_approval": False,
+                    "ask_popup": False,
+                    "timeout_skip_sec": 0,
+                }
+            ],
+        )
+        rec = app.state.orchestrator.create_task(prompt="历史问题保留测试：整理年度计划", extra_input="分季度列出")
+        tid = rec["task_id"]
+        await app.state.orchestrator.run_task(tid)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:12450") as client:
+            token = await self._get_token(client)
+            headers = {"X-DSH-Token": token}
+
+            # 1) 历史列表带 extra_input 与 deliverable_preview
+            r_list = await client.get("/api/tasks", headers=headers)
+            self.assertEqual(r_list.status_code, 200)
+            t_item = r_list.json()["tasks"][0]
+            self.assertEqual(t_item["task_id"], tid)
+            self.assertEqual(t_item["extra_input"], "分季度列出")
+            self.assertTrue(len(t_item["deliverable_preview"]) > 0)
+
+            # 2) 导出 Markdown
+            r_exp = await client.get(f"/api/tasks/{tid}/export", headers=headers)
+            self.assertEqual(r_exp.status_code, 200)
+            self.assertIn("历史问题保留测试：整理年度计划", r_exp.text)
+
+            # 3) 唤回托盘窗口接口
+            r_show = await client.post("/internal/show-window")
+            self.assertEqual(r_show.status_code, 200)
+            self.assertEqual(shown["count"], 1)
+
+            # 4) 删除已完成的历史记录
+            r_del = await client.delete(f"/api/tasks/{tid}", headers=headers)
+            self.assertEqual(r_del.status_code, 200)
+            self.assertTrue(r_del.json()["ok"])
+            r_after = await client.get(f"/api/tasks/{tid}", headers=headers)
+            self.assertEqual(r_after.status_code, 404)
 
 
 if __name__ == "__main__":

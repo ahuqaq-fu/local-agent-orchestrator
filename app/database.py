@@ -856,6 +856,14 @@ class Database:
         ]
 
     # -------- ntfy_cmd_history 手机遥控幂等记录 --------
+    def delete_task_record(self, task_id: str) -> bool:
+        """删除单条历史问题及其关联的执行日志与卡点决策记录。"""
+        with self.connect() as conn:
+            conn.execute("DELETE FROM execution_logs WHERE task_id = ?", (task_id,))
+            conn.execute("DELETE FROM gate_decisions WHERE task_id = ?", (task_id,))
+            cur = conn.execute("DELETE FROM task_envelopes WHERE task_id = ?", (task_id,))
+            return cur.rowcount > 0
+
     def record_ntfy_cmd_if_new(self, cmd_id: str, action: str) -> bool:
         """原子记录手机指令 ID；若已存在返回 False（防重放），首次返回 True。"""
         now = _utc_now()

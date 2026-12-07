@@ -241,7 +241,9 @@ class TaskSummaryItem(BaseModel):
     current_slot_id: str | None = None
     author_agent: str | None = None
     original_prompt: str = ""
+    extra_input: str = ""
     summary: str = ""
+    deliverable_preview: str = ""
     updated_at: str
 
 
