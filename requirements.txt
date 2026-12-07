@@ -5,3 +5,5 @@ pydantic>=2.10.0
 keyring>=25.5.0
 qrcode>=8.0
 pywebview>=5.0
+playwright>=1.45.0
+requests>=2.31.0

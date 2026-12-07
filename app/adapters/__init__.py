@@ -8,11 +8,13 @@ from app.adapters.base import BaseAdapter, ExecuteResult, TestResult, clean_outp
 from app.adapters.cli_mcp import CliMcpAdapter
 from app.adapters.local_http import LocalHttpAdapter, validate_local_http_url
 from app.adapters.official_api import OfficialApiAdapter
+from app.adapters.web_playwright import WEB_AI_PROVIDERS, WebPlaywrightAdapter
 
 ADAPTER_MAP: dict[str, type[BaseAdapter]] = {
     "official_api": OfficialApiAdapter,
     "local_http": LocalHttpAdapter,
     "cli_mcp": CliMcpAdapter,
+    "web_playwright": WebPlaywrightAdapter,
 }
 
 
@@ -35,6 +37,8 @@ __all__ = [
     "LocalHttpAdapter",
     "OfficialApiAdapter",
     "TestResult",
+    "WEB_AI_PROVIDERS",
+    "WebPlaywrightAdapter",
     "build_adapter",
     "clean_output",
     "validate_local_http_url",

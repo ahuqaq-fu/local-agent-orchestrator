@@ -182,7 +182,7 @@ class Step2AcceptanceTests(unittest.IsolatedAsyncioTestCase):
             display_name="纠错测试模型",
             adapter_type="official_api",
             endpoint_config={"base_url": "https://api.example.com/v1", "model_name": "m1"},
-            capabilities=["text"],
+            capabilities=["text", "reasoning"],
         )
         rec = app.state.orchestrator.create_task(prompt="验证原地纠错")
         detail = await app.state.orchestrator.run_task(rec["task_id"])
@@ -363,20 +363,20 @@ class Step2AcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(captured_prompts), 3)
 
         p1, p2, p3 = captured_prompts[0][1], captured_prompts[1][1], captured_prompts[2][1]
-        # 第 1 步仅注入 01_planner.md
-        self.assertIn("01 任务规划与架构拆解师", p1)
-        self.assertNotIn("02 核心内容与代码执行专家", p1)
-        self.assertNotIn("03 质量审查与纠错把关人", p1)
+        # 第 1 步仅注入 01_requirement_analyst.md
+        self.assertIn("# 需求分析员", p1)
+        self.assertNotIn("# 工作实干家", p1)
+        self.assertNotIn("# 文案编辑员", p1)
 
-        # 第 2 步仅注入 02_executor.md
-        self.assertIn("02 核心内容与代码执行专家", p2)
-        self.assertNotIn("01 任务规划与架构拆解师", p2)
-        self.assertNotIn("03 质量审查与纠错把关人", p2)
+        # 第 2 步仅注入 02_worker.md
+        self.assertIn("# 工作实干家", p2)
+        self.assertNotIn("# 需求分析员", p2)
+        self.assertNotIn("# 文案编辑员", p2)
 
-        # 第 3 步仅注入 03_reviewer.md
-        self.assertIn("03 质量审查与纠错把关人", p3)
-        self.assertNotIn("01 任务规划与架构拆解师", p3)
-        self.assertNotIn("02 核心内容与代码执行专家", p3)
+        # 第 3 步仅注入 03_copy_editor.md
+        self.assertIn("# 文案编辑员", p3)
+        self.assertNotIn("# 需求分析员", p3)
+        self.assertNotIn("# 工作实干家", p3)
 
         # 额外验证：如果第 2 步不断返回 revise，受 max_revisions=2 保护绝不死循环
         revise_calls = {"n": 0}
@@ -454,10 +454,10 @@ class Step2AcceptanceTests(unittest.IsolatedAsyncioTestCase):
             token = await self._get_token(client)
             headers = {"X-DSH-Token": token}
 
-            # 首次查询默认工作流，确认自动初始化 3 步标准模板
+            # 首次查询默认工作流，确认自动初始化 4 步标准业务岗位模板
             r_def = await client.get("/api/workflows/default", headers=headers)
             self.assertEqual(r_def.status_code, 200)
-            self.assertEqual(r_def.json()["total_steps"], 3)
+            self.assertEqual(r_def.json()["total_steps"], 4)
 
             # 调换两个槽位的顺序与绑定 Agent（故意乱序传入，验证按 step_order 严格执行）
             r_put = await client.put(
@@ -525,7 +525,7 @@ class Step2AcceptanceTests(unittest.IsolatedAsyncioTestCase):
             display_name="看板测试工具",
             adapter_type="official_api",
             endpoint_config={"base_url": "https://api.example.com/v1", "model_name": "m"},
-            capabilities=["text"],
+            capabilities=["text", "reasoning"],
         )
 
         transport = httpx.ASGITransport(app=app)

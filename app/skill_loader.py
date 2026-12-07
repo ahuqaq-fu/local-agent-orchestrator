@@ -51,16 +51,27 @@ def _extract_md_title(md_path: Path) -> str:
     return md_path.stem
 
 
+STANDARD_ROLE_SKILL_ORDER: tuple[str, ...] = (
+    "01_requirement_analyst.md",
+    "02_worker.md",
+    "03_copy_editor.md",
+    "04_reviewer_pro.md",
+)
+
+
 def list_available_skills(
     *,
     builtin_dir: Path | None = None,
     extra_dirs: list[Path | str] | None = None,
 ) -> list[dict[str, Any]]:
-    """扫描内置 skills_builtin/ 及本机自定义技能目录中的所有 .md 技能说明书。"""
+    """扫描内置 skills_builtin/ 及本机自定义技能目录中的所有业务岗位 .md 技能说明书（过滤独立协调员 dsh 提示词）。"""
     items: list[dict[str, Any]] = []
     b_dir = (builtin_dir or SKILLS_BUILTIN_DIR).resolve()
     if b_dir.exists() and b_dir.is_dir():
-        for md in sorted(b_dir.glob("*.md")):
+        all_mds = [md for md in sorted(b_dir.glob("*.md")) if md.name != "00_dsh_coordinator.md"]
+        priority_map = {name: i for i, name in enumerate(STANDARD_ROLE_SKILL_ORDER)}
+        all_mds.sort(key=lambda p: (priority_map.get(p.name, 99), p.name))
+        for md in all_mds:
             items.append(
                 {
                     "name": _extract_md_title(md),

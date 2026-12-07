@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-AdapterType = Literal["official_api", "local_http", "cli_mcp"]
+AdapterType = Literal["official_api", "local_http", "cli_mcp", "web_playwright"]
 CapabilityTag = Literal[
     "text",
     "reasoning",
@@ -29,6 +29,8 @@ class EndpointConfigModel(BaseModel):
     args: list[str] = Field(default_factory=list, description="命令行启动或探测参数列表")
     timeout_sec: int = Field(default=60, ge=3, le=600, description="调用超时秒数")
     vendor_preset: str | None = Field(default=None, description="厂商模板标识（可选）")
+    provider: str | None = Field(default=None, description="网页端 AI 平台标识（gemini/deepseek/claude/chatgpt/kimi）")
+    profile_dir: str | None = Field(default=None, description="Playwright 持久化浏览器配置目录（可选）")
 
     @field_validator("base_url", "model_name", "health_path", "command_path", mode="before")
     @classmethod

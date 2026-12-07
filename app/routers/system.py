@@ -61,6 +61,13 @@ async def get_system_info(request: Request) -> dict[str, Any]:
     }
 
 
+@router.get("/dsh-status")
+async def get_dsh_coordinator_status(request: Request) -> dict[str, Any]:
+    """返回全局独立「流水线协调员 (dsh)」实时调度状态与手机 ntfy 通信状态。"""
+    ntfy_info = request.app.state.ntfy.get_pairing_info() if hasattr(request.app.state, "ntfy") else {}
+    return request.app.state.dsh.get_snapshot(ntfy_info=ntfy_info)
+
+
 @router.get("/presets")
 async def get_presets() -> dict[str, Any]:
     return {

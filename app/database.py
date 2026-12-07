@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
-from app.config import DB_PATH
+from app.config import BUILTIN_TOOL_POOL, DB_PATH
 
 
 def _utc_now() -> str:
@@ -22,7 +22,7 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS agent_registry (
     agent_id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
-    adapter_type TEXT NOT NULL CHECK (adapter_type IN ('official_api', 'local_http', 'cli_mcp')),
+    adapter_type TEXT NOT NULL CHECK (adapter_type IN ('official_api', 'local_http', 'cli_mcp', 'web_playwright')),
     endpoint_config TEXT NOT NULL,
     key_ref TEXT,
     capabilities TEXT NOT NULL,
@@ -143,6 +143,32 @@ class Database:
             if "require_approval" not in cols:
                 conn.execute(
                     "ALTER TABLE workflow_slots ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0;"
+                )
+            # 平滑迁移旧版 agent_registry CHECK 约束，允许 web_playwright 网页端执行器
+            tbl_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='agent_registry';"
+            ).fetchone()
+            tbl_sql = str(tbl_row["sql"]) if tbl_row and tbl_row["sql"] else ""
+            if tbl_sql and "web_playwright" not in tbl_sql:
+                conn.executescript(
+                    """
+                    ALTER TABLE agent_registry RENAME TO agent_registry_old;
+                    CREATE TABLE agent_registry (
+                        agent_id TEXT PRIMARY KEY,
+                        display_name TEXT NOT NULL,
+                        adapter_type TEXT NOT NULL CHECK (adapter_type IN ('official_api', 'local_http', 'cli_mcp', 'web_playwright')),
+                        endpoint_config TEXT NOT NULL,
+                        key_ref TEXT,
+                        capabilities TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'busy', 'cooldown', 'disabled')),
+                        last_test_ok INTEGER NOT NULL DEFAULT 0,
+                        last_test_msg TEXT DEFAULT '尚未测试',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    INSERT INTO agent_registry SELECT * FROM agent_registry_old;
+                    DROP TABLE agent_registry_old;
+                    """
                 )
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES ('view_mode', 'pipeline');"
@@ -355,36 +381,89 @@ class Database:
                 continue
         return ports
 
+    def ensure_builtin_tool_pool(self) -> list[dict[str, Any]]:
+        """确保内置执行工具池（Antigravity + 5 大网页端 AI）存在于本地账本中（幂等，不覆盖用户修改）。"""
+        now = _utc_now()
+        with self.connect() as conn:
+            for item in BUILTIN_TOOL_POOL:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO agent_registry (
+                        agent_id, display_name, adapter_type, endpoint_config,
+                        key_ref, capabilities, status, last_test_ok, last_test_msg,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, NULL, ?, 'idle', 0, '内置执行器（点击测试或首次执行登录）', ?, ?)
+                    """,
+                    (
+                        item["agent_id"],
+                        item["display_name"],
+                        item["adapter_type"],
+                        json.dumps(item["endpoint_config"], ensure_ascii=False),
+                        json.dumps(item["capabilities"], ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+        return self.list_agents()
+
     # -------- workflow_slots 操作 --------
-    def ensure_default_workflow_slots(self, flow_id: str = "default") -> list[dict[str, Any]]:
-        """若工作流槽位为空，自动初始化开箱即用的 3 步标准中文模板。"""
+    def ensure_default_workflow_slots(
+        self,
+        flow_id: str = "default",
+        *,
+        upgrade_legacy: bool = False,
+    ) -> list[dict[str, Any]]:
+        """若工作流槽位为空（或生产启动检测到旧版默认 3 步模板），初始化 4 大标准业务岗位。"""
         existing = self.list_workflow_slots(flow_id)
         if existing:
-            return existing
+            if upgrade_legacy and len(existing) == 3:
+                legacy_names = {s["role_name"] for s in existing}
+                if legacy_names == {"需求拆解与规划", "核心执行与生成", "质量审查与校对"}:
+                    existing = []
+            if existing:
+                return existing
+
+        # 检查是否已注册内置执行器，若存在则默认绑定对应工具
+        known_ids = {a["agent_id"] for a in self.list_agents()}
+        gemini_id = "builtin_web_gemini" if "builtin_web_gemini" in known_ids else None
+        agy_id = "builtin_antigravity" if "builtin_antigravity" in known_ids else None
+
         defaults = [
             {
                 "slot_id": "slot_step_1",
                 "step_order": 1,
-                "role_name": "需求拆解与规划",
-                "bound_agent_id": None,
-                "required_capabilities": ["text"],
-                "skill_path": "skills_builtin/01_planner.md",
+                "role_name": "需求分析员",
+                "bound_agent_id": gemini_id,
+                "required_capabilities": ["reasoning"],
+                "skill_path": "skills_builtin/01_requirement_analyst.md",
+                "require_approval": False,
             },
             {
                 "slot_id": "slot_step_2",
                 "step_order": 2,
-                "role_name": "核心执行与生成",
-                "bound_agent_id": None,
-                "required_capabilities": ["text"],
-                "skill_path": "skills_builtin/02_executor.md",
+                "role_name": "工作实干家",
+                "bound_agent_id": agy_id,
+                "required_capabilities": ["reasoning", "coding"],
+                "skill_path": "skills_builtin/02_worker.md",
+                "require_approval": False,
             },
             {
                 "slot_id": "slot_step_3",
                 "step_order": 3,
-                "role_name": "质量审查与校对",
+                "role_name": "文案编辑员",
                 "bound_agent_id": None,
                 "required_capabilities": ["text"],
-                "skill_path": "skills_builtin/03_reviewer.md",
+                "skill_path": "skills_builtin/03_copy_editor.md",
+                "require_approval": False,
+            },
+            {
+                "slot_id": "slot_step_4",
+                "step_order": 4,
+                "role_name": "审查员",
+                "bound_agent_id": agy_id,
+                "required_capabilities": ["reasoning", "coding"],
+                "skill_path": "skills_builtin/04_reviewer_pro.md",
+                "require_approval": True,
             },
         ]
         return self.replace_workflow_slots(flow_id, defaults)

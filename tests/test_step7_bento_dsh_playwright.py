@@ -1,0 +1,288 @@
+"""v4.3.0 验收测试：独立协调员 dsh 权限锁定、4 大标准岗位与 6 个内置工具池、Playwright 网页端适配器、PIN+放行指令及 Bento/FLIP 前端。"""
+
+from __future__ import annotations
+
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import httpx
+
+from app.adapters import build_adapter
+from app.adapters.web_playwright import WEB_AI_PROVIDERS
+from app.dsh_coordinator import (
+    DSH_ALLOWED_ACTIONS,
+    DSH_FORBIDDEN_ACTIONS,
+    DshCoordinator,
+    assert_dsh_action_allowed,
+)
+from app.main import create_app
+from app.ntfy_service import NtfyService
+
+
+class Step7BentoDshPlaywrightTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="dsh_step7_")
+        self.data_dir = Path(self._tmp.name) / "data"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    async def _get_token(self, client: httpx.AsyncClient) -> str:
+        resp = await client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        m = re.search(r'<meta name="dsh-token" content="([^"]+)"', resp.text)
+        self.assertIsNotNone(m)
+        assert m is not None
+        return m.group(1)
+
+    def test_1_dsh_coordinator_permission_lock_and_directive_schema(self) -> None:
+        """验证流水线协调员 (dsh) 代码级权限锁与标准 JSON 调度指令格式。"""
+        dsh = DshCoordinator()
+        for allowed in (
+            "route",
+            "validate",
+            "retry",
+            "update_state",
+            "notify_phone",
+            "wait_human",
+            "approve",
+            "complete",
+            "stop",
+        ):
+            self.assertEqual(assert_dsh_action_allowed(allowed), allowed)
+            self.assertIn(allowed, DSH_ALLOWED_ACTIONS)
+
+        for forbidden in ("decompose_task", "modify_architecture", "rewrite_core_plan", "edit_business_code", "hack_step"):
+            with self.assertRaises(PermissionError):
+                assert_dsh_action_allowed(forbidden)
+            with self.assertRaises(PermissionError):
+                dsh.issue_directive(
+                    task_id="task_forbidden",
+                    current_step=1,
+                    action=forbidden,
+                    next_role="需求分析员",
+                    assigned_tool="网页端 - Gemini",
+                    phone_notify="不应成功",
+                )
+        self.assertTrue({"decompose_task", "modify_architecture"}.issubset(DSH_FORBIDDEN_ACTIONS))
+
+        directive = dsh.issue_directive(
+            task_id="task_demo_001",
+            current_step=4,
+            action="wait_human",
+            next_role="审查员",
+            assigned_tool="Antigravity",
+            phone_notify="审查员已交卷，请回复 PIN + 放行",
+            total_steps=4,
+        )
+        self.assertEqual(
+            set(directive.keys()),
+            {"task_id", "current_step", "action", "next_role", "assigned_tool", "phone_notify"},
+        )
+        snap = dsh.get_snapshot(ntfy_info={"connected": True, "enabled": True})
+        self.assertEqual(snap["state"], "waiting_approval")
+        self.assertEqual(snap["current_step"], 4)
+        self.assertEqual(snap["current_role"], "审查员")
+        self.assertEqual(snap["assigned_tool"], "Antigravity")
+
+    async def test_2_builtin_tools_4_roles_dsh_api_and_skill_editor(self) -> None:
+        """验证内置 6 工具池、4 大标准业务岗位、dsh 状态接口及抽屉提示词安全读写。"""
+        app = create_app(
+            data_dir=self.data_dir,
+            enable_ntfy_listener=False,
+            seed_builtin_tools=True,
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:12450") as client:
+            token = await self._get_token(client)
+            headers = {"X-DSH-Token": token}
+
+            # 1) 验证 6 个内置工具池已播种
+            r_agents = await client.get("/api/agents", headers=headers)
+            self.assertEqual(r_agents.status_code, 200)
+            names = {a["display_name"] for a in r_agents.json()["agents"]}
+            for expected in (
+                "Antigravity",
+                "网页端 - Gemini",
+                "网页端 - DeepSeek",
+                "网页端 - Claude",
+                "网页端 - ChatGPT",
+                "网页端 - Kimi",
+            ):
+                self.assertIn(expected, names)
+
+            # 2) 验证默认 4 个标准岗位与默认绑定/审批卡点
+            r_wf = await client.get("/api/workflows/default", headers=headers)
+            self.assertEqual(r_wf.status_code, 200)
+            slots = r_wf.json()["slots"]
+            self.assertEqual(len(slots), 4)
+            self.assertEqual([s["role_name"] for s in slots], ["需求分析员", "工作实干家", "文案编辑员", "审查员"])
+            self.assertEqual(slots[0]["required_capabilities"], ["reasoning"])
+            self.assertEqual(slots[1]["required_capabilities"], ["reasoning", "coding"])
+            self.assertEqual(slots[2]["required_capabilities"], ["text"])
+            self.assertEqual(slots[3]["required_capabilities"], ["reasoning", "coding"])
+            self.assertTrue(slots[3]["require_approval"])
+            self.assertEqual(slots[0]["bound_agent_id"], "builtin_web_gemini")
+            self.assertEqual(slots[1]["bound_agent_id"], "builtin_antigravity")
+            self.assertFalse(slots[2]["bound_agent_id"])
+            self.assertEqual(slots[3]["bound_agent_id"], "builtin_antigravity")
+
+            # 3) 验证 dsh 不出现在业务步骤技能下拉列表中，且独立监控接口可用
+            r_skills = await client.get("/api/workflows/skills", headers=headers)
+            self.assertEqual(r_skills.status_code, 200)
+            skill_files = [s["file_name"] for s in r_skills.json()["skills"]]
+            self.assertNotIn("00_dsh_coordinator.md", skill_files)
+            self.assertEqual(
+                skill_files[:4],
+                [
+                    "01_requirement_analyst.md",
+                    "02_worker.md",
+                    "03_copy_editor.md",
+                    "04_reviewer_pro.md",
+                ],
+            )
+
+            r_dsh = await client.get("/api/system/dsh-status", headers=headers)
+            self.assertEqual(r_dsh.status_code, 200)
+            dsh_data = r_dsh.json()
+            self.assertEqual(dsh_data["coordinator_name"], "流水线协调员 (dsh)")
+            self.assertIn("decompose_task", dsh_data["forbidden_actions"])
+            self.assertIn("ntfy_connected", dsh_data)
+            self.assertIn("ntfy_intercepted_count", dsh_data)
+
+            # 4) 验证第三层抽屉岗位提示词读取与越权路径拦截
+            r_read = await client.get(
+                "/api/workflows/skill-content",
+                params={"skill_path": "skills_builtin/01_requirement_analyst.md"},
+                headers=headers,
+            )
+            self.assertEqual(r_read.status_code, 200)
+            self.assertIn("需求分析员", r_read.json()["content"])
+
+            r_escape = await client.get(
+                "/api/workflows/skill-content",
+                params={"skill_path": "../../Windows/win.ini"},
+                headers=headers,
+            )
+            self.assertIn(r_escape.status_code, (403, 404))
+
+    async def test_3_web_playwright_adapter_and_ntfy_pin_approve(self) -> None:
+        """验证 Playwright 适配器注册、安全测试连通性与手机 PIN+放行/停止 文本指令。"""
+        adapter = build_adapter("web_playwright", {"provider": "gemini"})
+        self.assertEqual(adapter.adapter_type, "web_playwright")
+        self.assertTrue({"gemini", "deepseek", "claude", "chatgpt", "kimi"}.issubset(WEB_AI_PROVIDERS.keys()))
+
+        # 未安装或已安装 Playwright 时均应平稳返回中文诊断结果，绝不抛未捕获异常
+        probe = await adapter.test_connection()
+        self.assertIsInstance(probe.message, str)
+        self.assertTrue(len(probe.message) > 0)
+
+        # 验证手机 ntfy 文本指令：PIN + 放行 / OK 放行 / STOP 停止
+        events: list[tuple[str, str]] = []
+
+        async def _on_approve(task_id: str) -> dict[str, Any]:
+            events.append(("approve", task_id))
+            return {"ok": True, "message": "已放行测试任务"}
+
+        async def _on_stop(task_id: str) -> dict[str, Any]:
+            events.append(("stop", task_id))
+            return {"ok": True, "message": "已紧急停止测试任务"}
+
+        async def _on_dispatch(prompt: str, extra: str) -> dict[str, Any]:
+            events.append(("dispatch", f"{prompt}||{extra}"))
+            return {"ok": True, "task_id": "task_pin_ok", "message": "已启动"}
+
+        async def _mock_sender(_url: str, _payload: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True}
+
+        app = create_app(
+            data_dir=self.data_dir,
+            enable_ntfy_listener=False,
+        )
+        ntfy = NtfyService(
+            data_dir=self.data_dir,
+            db=app.state.db,
+            on_approve=_on_approve,
+            on_stop=_on_stop,
+            on_dispatch=_on_dispatch,
+            http_sender=_mock_sender,
+        )
+        ntfy.set_remote_pin("8848")
+
+        # 无 PIN 消息必须拦截
+        await ntfy._process_text_dispatch("放行", message_id="evt_no_pin")
+        self.assertEqual(len(events), 0)
+        self.assertEqual(ntfy.get_pairing_info()["intercepted_count"], 1)
+
+        # PIN 在前：8848 放行
+        await ntfy._process_text_dispatch("8848 放行", message_id="evt_approve_1")
+        # PIN 在后：OK 8848
+        await ntfy._process_text_dispatch("OK 8848", message_id="evt_approve_2")
+        # PIN + 停止
+        await ntfy._process_text_dispatch("8848 停止", message_id="evt_stop_1")
+        # PIN 在中间 + 竖线分隔补充要求
+        await ntfy._process_text_dispatch("写一份产品周报 8848 | 不超过 500 字", message_id="evt_task_1")
+
+        self.assertEqual(events[0], ("approve", ""))
+        self.assertEqual(events[1], ("approve", ""))
+        self.assertEqual(events[2], ("stop", ""))
+        self.assertEqual(events[3], ("dispatch", "写一份产品周报||不超过 500 字"))
+
+    def test_4_bento_neobrutalism_flip_drawer_and_zero_cdn_frontend(self) -> None:
+        """验证前端 Bento 12列网格、新粗野/新拟态材质、三层披露抽屉、FLIP 动画及零外网 CDN 红线。"""
+        fe_dir = PROJECT_ROOT / "frontend"
+        html = (fe_dir / "index.html").read_text(encoding="utf-8")
+        css = (fe_dir / "style.css").read_text(encoding="utf-8")
+        js = (fe_dir / "app.js").read_text(encoding="utf-8")
+        flip_js = (fe_dir / "flip_animator.js").read_text(encoding="utf-8")
+
+        # 1) 零外网 CDN 红线
+        for name, text in (("index.html", html), ("style.css", css), ("app.js", js), ("flip_animator.js", flip_js)):
+            self.assertNotRegex(text, r"(cdn\.|unpkg\.com|jsdelivr|googleapis\.com/css|cdnjs)", msg=f"{name} 含外网 CDN")
+
+        # 2) 五大 Bento 模块化功能舱 + 独立 dsh 监控 + 第三层右滑抽屉
+        for needle in (
+            "bento-12-grid",
+            "pod-task",
+            "pod-dsh",
+            "pod-gateway",
+            "pod-toolbox",
+            "流水线协调员 (dsh)",
+            'id="detailDrawer"',
+            'src="/static/flip_animator.js"',
+        ):
+            self.assertIn(needle, html)
+
+        # 3) Neobrutalism 硬朗边框阴影 + Neumorphism 内凹/外凸 + 12列/6列/1列响应断点
+        for needle in (
+            "repeat(12, minmax(0, 1fr))",
+            "repeat(6, minmax(0, 1fr))",
+            "2.5px solid",
+            "5px 5px 0px",
+            "inset",
+            "dropPulse",
+            "nodeBreath",
+            "drawerSlideIn",
+        ):
+            self.assertIn(needle, css)
+
+        # 4) FLIP 动画引擎 + 6 个直白能力词 + 独立 dsh 状态刷新 + 提示词抽屉接口
+        self.assertIn("class FlipAnimator", flip_js)
+        self.assertIn("cubic-bezier(0.22, 1, 0.36, 1)", flip_js)
+        for cap_label in ("写文字", "想方案", "写代码", "看图片", "控电脑", "发汇报"):
+            self.assertIn(cap_label, js)
+        for api_path in ("/api/system/dsh-status", "/api/workflows/skill-content"):
+            self.assertIn(api_path, js)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

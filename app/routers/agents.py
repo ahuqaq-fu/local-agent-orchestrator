@@ -71,6 +71,13 @@ def _validate_adapter_payload(
         if not cmd_path:
             raise HTTPException(status_code=400, detail="请选择或填写本地可执行程序 / 脚本路径")
         cfg["command_path"] = cmd_path
+    elif adapter_type == "web_playwright":
+        provider = str(cfg.get("provider") or "gemini").strip().lower()
+        cfg["provider"] = provider
+        if not cfg.get("base_url"):
+            from app.adapters.web_playwright import WEB_AI_PROVIDERS
+
+            cfg["base_url"] = WEB_AI_PROVIDERS.get(provider, WEB_AI_PROVIDERS["gemini"])["url"]
     return cfg
 
 

@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from app.adapters import BaseAdapter, ExecuteResult, build_adapter
 from app.database import Database
+from app.dsh_coordinator import DshCoordinator
 from app.envelope import (
     TaskEnvelopePayload,
     parse_and_repair_envelope,
@@ -51,6 +52,7 @@ class WorkflowOrchestrator:
         default_max_revisions: int = 2,
         power_guard: PowerGuard | None = None,
         ntfy_service: Any | None = None,
+        dsh: DshCoordinator | None = None,
     ) -> None:
         self.db = db
         self.security = security
@@ -61,12 +63,13 @@ class WorkflowOrchestrator:
         self.default_max_revisions = int(default_max_revisions)
         self.power_guard = power_guard or PowerGuard()
         self.ntfy_service = ntfy_service
+        self.dsh = dsh or DshCoordinator()
         self._cooldown_until: dict[str, float] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._running_tasks: dict[str, asyncio.Task[Any]] = {}
         self._approval_events: dict[str, asyncio.Event] = {}
         self._stop_requested: set[str] = set()
-        # 确保默认 3 步标准槽位就绪
+        # 确保默认 4 步标准业务岗位就绪
         self.db.ensure_default_workflow_slots("default")
 
     # -------- 冷却管理 --------
@@ -490,6 +493,15 @@ class WorkflowOrchestrator:
                         break
 
                     tried_agents.add(agent["agent_id"])
+                    self.dsh.issue_directive(
+                        task_id=task_id,
+                        current_step=int(slot["step_order"]),
+                        action="retry" if is_fallback else "route",
+                        next_role=slot["role_name"],
+                        assigned_tool=agent["display_name"],
+                        phone_notify=f"步骤 {slot['step_order']}/{len(slots)}「{slot['role_name']}」由 {agent['display_name']} 接手执行",
+                        total_steps=len(slots),
+                    )
                     if is_fallback:
                         self.db.add_execution_log(
                             task_id=task_id,
@@ -668,6 +680,15 @@ class WorkflowOrchestrator:
 
                 prev_envelope = step_dict
                 if will_finish:
+                    self.dsh.issue_directive(
+                        task_id=task_id,
+                        current_step=int(slot["step_order"]),
+                        action="complete",
+                        next_role="done",
+                        assigned_tool=used_agent["display_name"],
+                        phone_notify=f"任务 {task_id} 已全部验收完成：{step_envelope.summary[:120]}",
+                        total_steps=len(slots),
+                    )
                     if self.ntfy_service is not None:
                         await self.ntfy_service.send_mobile_notification(
                             title=f"任务已完成 · {slot['role_name']}",
@@ -681,6 +702,15 @@ class WorkflowOrchestrator:
                 if needs_approval:
                     ev = asyncio.Event()
                     self._approval_events[task_id] = ev
+                    self.dsh.issue_directive(
+                        task_id=task_id,
+                        current_step=int(slot["step_order"]),
+                        action="wait_human",
+                        next_role=slots[next_slot_idx]["role_name"] if 0 <= next_slot_idx < len(slots) else slot["role_name"],
+                        assigned_tool=used_agent["display_name"],
+                        phone_notify=f"步骤「{slot['role_name']}」已完成，等待手机发送「PIN + 放行」或点击放行按钮",
+                        total_steps=len(slots),
+                    )
                     self.db.add_execution_log(
                         task_id=task_id,
                         slot_id=slot["slot_id"],

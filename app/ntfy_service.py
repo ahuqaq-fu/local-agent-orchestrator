@@ -148,6 +148,7 @@ class NtfyService:
         self._listener_connected: bool = False
         self._listener_error: str = ""
         self._last_command_feedback: dict[str, Any] | None = None
+        self._intercepted_count: int = 0
 
     def _new_topics(self) -> tuple[str, str]:
         out_topic = f"dsh-out-{secrets.token_urlsafe(18)}"
@@ -254,6 +255,7 @@ class NtfyService:
             "listener_running": bool(self._listener_task and not self._listener_task.done()),
             "listener_connected": self._listener_connected,
             "listener_error": self._listener_error,
+            "intercepted_count": self._intercepted_count,
             "last_command_feedback": self._last_command_feedback,
         }
 
@@ -498,14 +500,80 @@ class NtfyService:
         *,
         message_id: str | None = None,
     ) -> dict[str, Any]:
-        """处理手机 ntfy 发来的纯文本远程派活指令（任意位置携带安全 PIN，支持 | 分隔补充要求）。"""
+        """
+        处理手机 ntfy 发来的纯文本远程指令（任意位置携带安全 PIN）：
+        1. 若剔除 PIN 后为「放行 / OK / 批准 / 同意 / 继续」-> 自动解锁当前卡点等待审批的任务；
+        2. 若剔除 PIN 后为「停止 / STOP / 取消」-> 立即强停当前运行中任务；
+        3. 其他非空文本 -> 支持用 | 分隔主需求与补充要求，自动创建并启动多 Agent 流水线。
+        """
         ok_pin, clean_text = self.verify_and_clean_pin(raw_msg)
         if not ok_pin:
-            logger.info("[安全拦截] 收到无有效 PIN 码的远程消息，已丢弃")
+            self._intercepted_count += 1
+            logger.info("[安全拦截] 收到无有效 PIN 码的远程消息，已丢弃（累计拦截 %d 次）", self._intercepted_count)
             return {
                 "accepted": False,
                 "reason": "invalid_pin",
                 "message": "安全拦截：消息未包含有效的远程安全 PIN，已丢弃",
+            }
+
+        norm_cmd = clean_text.strip().lower().strip("！!。.，, ")
+        approve_keywords = {"放行", "ok", "okay", "批准", "同意", "继续", "approve", "放行下一步", "拍板", "拍板放行"}
+        stop_keywords = {"停止", "stop", "取消", "紧急停止", "立即停止", "中止"}
+
+        cmd_id = (
+            f"txt_{message_id}"
+            if message_id
+            else f"txt_{hashlib.sha256(f'{raw_msg}:{int(time.time() // 10)}'.encode('utf-8')).hexdigest()[:16]}"
+        )
+
+        # 卡点放行指令（PIN + 放行 / PIN + OK）
+        if norm_cmd in approve_keywords:
+            if not self.db.record_ntfy_cmd_if_new(cmd_id, "approve"):
+                return {"accepted": False, "reason": "duplicate", "cmd_id": cmd_id, "message": "重复放行指令已拦截"}
+            exec_detail = await self.on_approve("") if self.on_approve is not None else {"ok": True}
+            self._last_command_feedback = {
+                "cmd_id": cmd_id,
+                "action": "approve",
+                "action_label": "手机口令放行",
+                "task_id": str(exec_detail.get("task_id") or ""),
+                "received_at": datetime.now(timezone.utc).isoformat(),
+                "result": exec_detail,
+            }
+            try:
+                await self.send_mobile_notification(
+                    title="✅ 已收到手机放行口令",
+                    message=str(exec_detail.get("message") or "卡点已解锁，流水线继续执行下一步！"),
+                    task_id=str(exec_detail.get("task_id") or ""),
+                    include_actions=False,
+                    priority=3,
+                )
+            except Exception:
+                pass
+            return {
+                "accepted": True,
+                "cmd_id": cmd_id,
+                "action": "approve",
+                "result": exec_detail,
+            }
+
+        # 紧急停止指令（PIN + 停止 / PIN + STOP）
+        if norm_cmd in stop_keywords:
+            if not self.db.record_ntfy_cmd_if_new(cmd_id, "stop"):
+                return {"accepted": False, "reason": "duplicate", "cmd_id": cmd_id, "message": "重复停止指令已拦截"}
+            exec_detail = await self.on_stop("") if self.on_stop is not None else {"ok": True}
+            self._last_command_feedback = {
+                "cmd_id": cmd_id,
+                "action": "stop",
+                "action_label": "手机口令急停",
+                "task_id": "",
+                "received_at": datetime.now(timezone.utc).isoformat(),
+                "result": exec_detail,
+            }
+            return {
+                "accepted": True,
+                "cmd_id": cmd_id,
+                "action": "stop",
+                "result": exec_detail,
             }
 
         if "|" in clean_text:
@@ -520,11 +588,6 @@ class NtfyService:
                 "message": "剔除安全 PIN 后任务内容为空，未启动任务",
             }
 
-        cmd_id = (
-            f"txt_{message_id}"
-            if message_id
-            else f"txt_{hashlib.sha256(f'{raw_msg}:{int(time.time() // 10)}'.encode('utf-8')).hexdigest()[:16]}"
-        )
         is_new = self.db.record_ntfy_cmd_if_new(cmd_id, "dispatch")
         if not is_new:
             return {

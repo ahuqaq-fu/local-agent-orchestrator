@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import FRONTEND_DIR, HOST, PORT, resolve_data_dir
 from app.database import Database
+from app.dsh_coordinator import DshCoordinator
 from app.ntfy_service import HttpSender, NtfyService
 from app.orchestrator import AdapterFactory, WorkflowOrchestrator
 from app.power_guard import PowerGuard
@@ -28,6 +29,7 @@ def create_app(
     cooldown_sec: float = 60.0,
     enable_ntfy_listener: bool = False,
     ntfy_http_sender: HttpSender | None = None,
+    seed_builtin_tools: bool = False,
 ) -> FastAPI:
     """构建独立可测试的 FastAPI 应用实例。"""
     resolved_data = resolve_data_dir(data_dir)
@@ -45,7 +47,7 @@ def create_app(
 
     app = FastAPI(
         title="流水线协同",
-        version="4.2.0",
+        version="4.3.0",
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
@@ -53,11 +55,15 @@ def create_app(
 
     app.state.data_dir = resolved_data
     app.state.db = Database(resolved_data / "pipeline.db")
+    if seed_builtin_tools:
+        app.state.db.ensure_builtin_tool_pool()
+        app.state.db.ensure_default_workflow_slots("default", upgrade_legacy=True)
     app.state.security = SecurityManager(
         resolved_data,
         force_fallback_vault=force_fallback_vault,
     )
     app.state.power_guard = PowerGuard()
+    app.state.dsh = DshCoordinator()
 
     orchestrator = WorkflowOrchestrator(
         app.state.db,
@@ -66,6 +72,7 @@ def create_app(
         adapter_factory=adapter_factory,
         cooldown_sec=cooldown_sec,
         power_guard=app.state.power_guard,
+        dsh=app.state.dsh,
     )
     async def _remote_dispatch(prompt: str, extra: str) -> dict[str, object]:
         record = orchestrator.create_task(
@@ -133,4 +140,4 @@ def create_app(
     return app
 
 
-app = create_app(enable_ntfy_listener=True)
+app = create_app(enable_ntfy_listener=True, seed_builtin_tools=True)

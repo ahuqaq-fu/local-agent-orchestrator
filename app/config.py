@@ -114,27 +114,97 @@ HOST: str = "127.0.0.1"
 PORT: int = 12450
 KEYRING_SERVICE_NAME: str = "LocalAgentOrchestrator"
 
-VALID_ADAPTER_TYPES: tuple[str, ...] = ("official_api", "local_http", "cli_mcp")
+VALID_ADAPTER_TYPES: tuple[str, ...] = ("official_api", "local_http", "cli_mcp", "web_playwright")
 VALID_CAPABILITIES: tuple[str, ...] = (
     "text",
     "reasoning",
     "coding",
     "vision",
     "desktop",
-    "routing",
     "reporting",
+    "routing",
 )
 VALID_STATUSES: tuple[str, ...] = ("idle", "busy", "cooldown", "disabled")
 
 CAPABILITY_LABELS: dict[str, str] = {
-    "text": "文本处理",
-    "reasoning": "深度推理",
-    "coding": "代码编写",
-    "vision": "图像理解",
-    "desktop": "桌面控制",
-    "routing": "流程路由",
-    "reporting": "状态汇报",
+    "text": "写文字",
+    "reasoning": "想方案",
+    "coding": "写代码",
+    "vision": "看图片",
+    "desktop": "控电脑",
+    "reporting": "发汇报",
+    "routing": "流转校验",
 }
+
+# 内置默认执行工具池（自动写入初始化工具箱，供拖拽与下拉选用）
+BUILTIN_TOOL_POOL: list[dict[str, Any]] = [
+    {
+        "agent_id": "builtin_antigravity",
+        "display_name": "Antigravity",
+        "adapter_type": "cli_mcp",
+        "endpoint_config": {
+            "command_path": "agy",
+            "args": ["--output-format", "text", "-p", "{prompt}"],
+            "timeout_sec": 180,
+        },
+        "capabilities": ["text", "reasoning", "coding", "desktop"],
+    },
+    {
+        "agent_id": "builtin_web_gemini",
+        "display_name": "网页端 - Gemini",
+        "adapter_type": "web_playwright",
+        "endpoint_config": {
+            "provider": "gemini",
+            "base_url": "https://gemini.google.com/app",
+            "timeout_sec": 150,
+        },
+        "capabilities": ["text", "reasoning", "coding", "vision"],
+    },
+    {
+        "agent_id": "builtin_web_deepseek",
+        "display_name": "网页端 - DeepSeek",
+        "adapter_type": "web_playwright",
+        "endpoint_config": {
+            "provider": "deepseek",
+            "base_url": "https://chat.deepseek.com/",
+            "timeout_sec": 150,
+        },
+        "capabilities": ["text", "reasoning", "coding"],
+    },
+    {
+        "agent_id": "builtin_web_claude",
+        "display_name": "网页端 - Claude",
+        "adapter_type": "web_playwright",
+        "endpoint_config": {
+            "provider": "claude",
+            "base_url": "https://claude.ai/new",
+            "timeout_sec": 150,
+        },
+        "capabilities": ["text", "reasoning", "coding", "vision"],
+    },
+    {
+        "agent_id": "builtin_web_chatgpt",
+        "display_name": "网页端 - ChatGPT",
+        "adapter_type": "web_playwright",
+        "endpoint_config": {
+            "provider": "chatgpt",
+            "base_url": "https://chatgpt.com/",
+            "timeout_sec": 150,
+        },
+        "capabilities": ["text", "reasoning", "coding", "vision"],
+    },
+    {
+        "agent_id": "builtin_web_kimi",
+        "display_name": "网页端 - Kimi",
+        "adapter_type": "web_playwright",
+        "endpoint_config": {
+            "provider": "kimi",
+            "base_url": "https://kimi.moonshot.cn/",
+            "timeout_sec": 150,
+        },
+        "capabilities": ["text", "reasoning", "reporting"],
+    },
+]
 
 PRESET_CATEGORIES: list[dict[str, str]] = [
     {"id": "global", "label": "海外主流"},
