@@ -193,14 +193,85 @@ def _extract_git_diff_summary(directory: Path, max_chars: int = 2200) -> str:
         return ""
 
 
+_SENSITIVE_FILENAMES: frozenset[str] = frozenset(
+    {
+        ".env",
+        ".dsh_security.json",
+        ".vault_fallback.json",
+        "ntfy_config.json",
+        "pipeline.db",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "credentials.json",
+        "secrets.json",
+    }
+)
+_SENSITIVE_EXTS: frozenset[str] = frozenset(
+    {".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".db", ".sqlite", ".sqlite3", ".env"}
+)
+_SENSITIVE_NAME_KEYWORDS: tuple[str, ...] = (
+    "secret",
+    "credential",
+    "password",
+    "private_key",
+    "id_rsa",
+    "id_ed25519",
+    "token",
+    ".env.",
+)
+_SENSITIVE_DIR_NAMES: frozenset[str] = frozenset(
+    {".git", ".ssh", ".aws", ".gnupg", ".kube", ".azure", "browser_profiles"}
+)
+_OUTBOUND_SECRET_RE = re.compile(
+    r"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bgh[pousr]_[A-Za-z0-9_]{20,}\b"
+    r"|\bAIza[0-9A-Za-z_-]{20,}\b"
+    r"|(?i:\b(?:api[_-]?key|secret|password|access[_-]?token|authorization)\s*[:=]\s*['\"]?[^\s'\",;]{6,}['\"]?))"
+)
+
+
+def _is_sensitive_path(path: Path) -> bool:
+    name_low = path.name.lower()
+    if name_low in _SENSITIVE_FILENAMES or path.suffix.lower() in _SENSITIVE_EXTS:
+        return True
+    if name_low.startswith(".env"):
+        return True
+    return any(kw in name_low for kw in _SENSITIVE_NAME_KEYWORDS)
+
+
+def _redact_text_secrets(text: str) -> str:
+    return _OUTBOUND_SECRET_RE.sub("<redacted-secret>", str(text or ""))
+
+
+def _is_within_allowed_workspaces(candidate: Path, allowed_workspaces: list[Path]) -> bool:
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    for root in allowed_workspaces:
+        try:
+            resolved.relative_to(root.resolve())
+            return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
 def _extract_directory_skeleton(directory: Path, max_files: int = 45) -> tuple[str, list[Path]]:
-    """提取多文件工程的目录骨架并按重要度挑出核心代码文件（跳过构建产物与依赖目录）。"""
+    """提取多文件工程的目录骨架并按重要度挑出核心代码文件（严格跳过敏感目录、私钥与凭证文件）。"""
     rel_paths: list[str] = []
     priority_files: list[Path] = []
     for root, dirs, files in os.walk(directory):
-        dirs[:] = sorted(d for d in dirs if d not in _IGNORE_DIRS and not d.startswith("."))
+        dirs[:] = sorted(
+            d for d in dirs if d not in _IGNORE_DIRS and d.lower() not in _SENSITIVE_DIR_NAMES and not d.startswith(".")
+        )
         for fname in sorted(files):
             full = Path(root) / fname
+            if _is_sensitive_path(full):
+                continue
             try:
                 rel = full.relative_to(directory).as_posix()
             except ValueError:
@@ -214,7 +285,7 @@ def _extract_directory_skeleton(directory: Path, max_files: int = 45) -> tuple[s
             break
     skeleton = "\n".join(f"- {p}" for p in rel_paths)
     if len(rel_paths) >= max_files:
-        skeleton += f"\n- ...（其余文件已自动折叠）"
+        skeleton += "\n- ...（其余文件已自动折叠）"
     # 按最近修改时间倒序，优先把刚改过的核心代码排在前面
     priority_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return skeleton, priority_files[:6]
@@ -227,38 +298,42 @@ def extract_smart_context(
     deliverable: str,
     step_results: list[dict[str, Any]],
     workspace_hint: Path | None = None,
+    allowed_workspaces: list[Path] | None = None,
     budget_chars: int = MAX_REVIEW_CONTEXT_CHARS,
 ) -> str:
     """
-    智能多文件上下文提取与压缩器：
-    1. 优先保留原始需求、补充约束与最新产物主干（首尾双截断防丢结论）；
-    2. 若产物或路径指向包含几十个文件的复杂工程，自动提取「目录树骨架 + git diff 变更摘要 + 最近改动的 Top-6 核心文件关键头尾片段」；
-    3. 严格控制在 budget_chars（默认 8000 字）以内，既不撑爆上下文又能精准暴露 Bug。
+    智能多文件上下文提取与压缩器（严格工作区白名单沙箱 + 敏感文件屏蔽 + 密钥脱敏）：
+    1. 严禁从模型输出（deliverable）中盲目解析任意硬盘路径触发自动读盘；
+    2. 仅当显式传入 workspace_hint 或用户原始需求中的路径位于 allowed_workspaces 白名单内时才扫描目录；
+    3. 自动屏蔽 .env / 私钥 / 凭证 / 数据库文件，并对所有提取片段执行密钥脱敏。
     """
     sections: list[str] = []
-    sections.append(f"【原始需求】\n{original_prompt.strip()[:1000]}")
+    sections.append(f"【原始需求】\n{_redact_text_secrets(original_prompt.strip()[:1000])}")
     if extra_input.strip():
-        sections.append(f"【补充约束】\n{extra_input.strip()[:500]}")
+        sections.append(f"【补充约束】\n{_redact_text_secrets(extra_input.strip()[:500])}")
 
     # 若存在多步骤交付，提取各步一句话交接脉络
     if step_results:
         chain_lines = [
-            f"- 第{s.get('step_order', idx)}步 {s.get('role_name', '')} ({s.get('agent_name', '')}): {str(s.get('summary') or '')[:140]}"
+            f"- 第{s.get('step_order', idx)}步 {s.get('role_name', '')} ({s.get('agent_name', '')}): {_redact_text_secrets(str(s.get('summary') or '')[:140])}"
             for idx, s in enumerate(step_results[-6:], start=1)
         ]
         sections.append("【流水线步骤交接链】\n" + "\n".join(chain_lines))
 
-    # 识别产物中是否引用本地目录
-    detected_dir = workspace_hint
-    if detected_dir is None:
-        for m in re.finditer(r"([A-Za-z]:\\[^\s\"'<>|*?\n]+)", f"{original_prompt}\n{deliverable}"):
+    # 安全边界：仅允许显式 workspace_hint 或位于 allowed_workspaces 白名单内的用户指定目录（绝不信任模型输出中的路径）
+    detected_dir: Path | None = None
+    if workspace_hint is not None:
+        if allowed_workspaces is None or _is_within_allowed_workspaces(workspace_hint, allowed_workspaces):
+            detected_dir = workspace_hint
+    elif allowed_workspaces:
+        for m in re.finditer(r"([A-Za-z]:\\[^\s\"'<>|*?\n]+)", original_prompt):
             cand = Path(m.group(1).rstrip(".,;:)）]"))
-            if cand.exists() and cand.is_dir():
+            if cand.exists() and cand.is_dir() and _is_within_allowed_workspaces(cand, allowed_workspaces):
                 detected_dir = cand
                 break
 
     # 主产物：过长时采用「头部 65% + 尾部 35%」保留架构概览与收尾结论
-    clean_deliv = str(deliverable or "").strip()
+    clean_deliv = _redact_text_secrets(str(deliverable or "").strip())
     deliv_budget = 3400 if detected_dir else 5200
     if len(clean_deliv) > deliv_budget:
         head_len = int(deliv_budget * 0.65)
@@ -270,14 +345,16 @@ def extract_smart_context(
         skeleton, top_files = _extract_directory_skeleton(detected_dir)
         if skeleton:
             sections.append(f"【工程目录结构骨架 ({detected_dir.name})】\n{skeleton[:1200]}")
-        git_summary = _extract_git_diff_summary(detected_dir, max_chars=1600)
+        git_summary = _redact_text_secrets(_extract_git_diff_summary(detected_dir, max_chars=1600))
         if git_summary:
             sections.append(f"【Git 变更摘要】\n{git_summary}")
         else:
             snippets: list[str] = []
             for fpath in top_files[:4]:
+                if _is_sensitive_path(fpath):
+                    continue
                 try:
-                    txt = fpath.read_text(encoding="utf-8", errors="replace")
+                    txt = _redact_text_secrets(fpath.read_text(encoding="utf-8", errors="replace"))
                     rel = fpath.relative_to(detected_dir).as_posix()
                     snippets.append(f"--- {rel} ---\n{txt[:380]}")
                 except Exception:

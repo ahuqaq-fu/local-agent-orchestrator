@@ -86,6 +86,27 @@ def _dpapi_unprotect(ciphertext: bytes) -> bytes | None:
         return None
 
 
+def _restrict_file_permissions_owner_only(path: Path) -> None:
+    """尽量将敏感凭证文件收紧为当前系统用户独享读写权限（静默无弹窗）。"""
+    try:
+        if sys.platform != "win32":
+            os.chmod(path, 0o600)
+            return
+        user = os.environ.get("USERNAME") or ""
+        if not user:
+            return
+        import subprocess
+
+        subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+            capture_output=True,
+            timeout=5,
+            creationflags=0x08000000,
+        )
+    except Exception:
+        pass
+
+
 def _derive_machine_key(salt: bytes) -> bytes:
     """基于本机特征与随机盐派生混淆密钥（仅用于无桌面会话 keyring 降级时）。"""
     fingerprint = "|".join(
@@ -136,27 +157,52 @@ class SecurityManager:
     def token(self) -> str:
         return self._token
 
+    def _write_local_token_file(self, token: str, created_at: str | None = None) -> None:
+        ts = created_at or datetime.now(timezone.utc).isoformat()
+        dpapi_blob = _dpapi_protect(token.encode("utf-8"))
+        if dpapi_blob is not None:
+            payload: dict[str, Any] = {
+                "scheme": "dpapi",
+                "blob": base64.b64encode(dpapi_blob).decode("ascii"),
+                "created_at": ts,
+            }
+        else:
+            payload = {
+                "scheme": "plain",
+                "token": token,
+                "created_at": ts,
+            }
+        self.security_file.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        _restrict_file_permissions_owner_only(self.security_file)
+
     def _ensure_local_token(self) -> str:
-        """首次启动自动生成 32 字节安全随机令牌并写入 .dsh_security.json。"""
+        """首次启动自动生成 32 字节安全随机令牌并以 Windows DPAPI 加密写入 .dsh_security.json（兼容旧明文平滑升级）。"""
         self.data_dir.mkdir(parents=True, exist_ok=True)
         if self.security_file.exists():
             try:
                 raw = json.loads(self.security_file.read_text(encoding="utf-8"))
+                if raw.get("scheme") == "dpapi" and raw.get("blob"):
+                    plain = _dpapi_unprotect(base64.b64decode(raw["blob"]))
+                    tok = plain.decode("utf-8").strip() if plain else ""
+                    if len(tok) >= 24:
+                        return tok
                 tok = str(raw.get("token", "")).strip()
                 if len(tok) >= 24:
+                    # Windows 下自动将旧版明文令牌文件无损升级为 DPAPI 密文
+                    if sys.platform == "win32":
+                        try:
+                            self._write_local_token_file(tok, created_at=str(raw.get("created_at") or ""))
+                        except Exception:
+                            pass
                     return tok
             except Exception as exc:
                 logger.warning("读取本地安全令牌文件失败，将重新生成: %s", exc)
 
         token = secrets.token_urlsafe(32)
-        payload = {
-            "token": token,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        self.security_file.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        self._write_local_token_file(token)
         return token
 
     def verify_token(self, candidate: str | None) -> bool:
@@ -192,6 +238,7 @@ class SecurityManager:
             json.dumps(data, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        _restrict_file_permissions_owner_only(self.fallback_vault_file)
 
     def _set_fallback_secret(self, key_ref: str, secret_value: str) -> None:
         vault = self._load_fallback_vault()

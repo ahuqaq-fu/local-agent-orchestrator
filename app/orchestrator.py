@@ -496,11 +496,20 @@ class WorkflowOrchestrator:
         调用智能上下文提取器 + 可用验收 AI 生成 <=1200 字的四段式手机体检简报；
         若当前无可用外部 AI 或调用超时，自动降级为离线结构化体检简报，确保手机指令永不无响应。
         """
+        # 严格工作区白名单：默认仅允许 data_dir/workspace，禁止从模型输出自动扫描宿主机任意目录
+        allowed_roots = [self.data_dir / "workspace"]
+        raw_ws = (self.db.get_user_setting("allowed_workspaces", "") or "").strip()
+        if raw_ws:
+            for item in raw_ws.splitlines():
+                clean_p = item.strip()
+                if clean_p:
+                    allowed_roots.append(Path(clean_p))
         smart_ctx = extract_smart_context(
             original_prompt=str(detail.get("original_prompt") or ""),
             extra_input=str(detail.get("envelope", {}).get("extra_input") or ""),
             deliverable=str(detail.get("deliverable") or ""),
             step_results=list(detail.get("step_results") or []),
+            allowed_workspaces=allowed_roots,
         )
         review_agents = [
             a for a in self.db.list_agents(status="idle")

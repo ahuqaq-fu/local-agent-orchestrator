@@ -24,6 +24,7 @@ from app.database import Database
 from app.remote_commands import (
     MAX_NTFY_ATTACHMENT_BYTES,
     ParsedRemoteCommand,
+    _redact_text_secrets,
     parse_remote_command,
 )
 
@@ -93,6 +94,12 @@ def _normalize_server_url(url: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("ntfy 服务器地址必须以 http:// 或 https:// 开头")
     return clean
+
+
+def _is_public_ntfy_server(url: str) -> bool:
+    """判断是否为公共托管的 ntfy.sh 服务（无端到端加密，默认禁止自动直传成果压缩包）。"""
+    host = (urlparse(str(url or "")).hostname or "").strip().lower()
+    return host == "ntfy.sh" or host.endswith(".ntfy.sh")
 
 
 def _pure_python_fallback_svg_qr(payload: str) -> str:
@@ -445,6 +452,8 @@ class NtfyService:
         return {
             "enabled": bool(self._config.get("enabled", True)),
             "server_url": server_url,
+            "is_public_server": _is_public_ntfy_server(server_url),
+            "allow_public_attachments": bool(self._config.get("allow_public_attachments", False)),
             "out_topic": out_topic,
             "out_topic_masked": _mask_topic(out_topic),
             "in_topic": in_topic,
@@ -564,13 +573,13 @@ class NtfyService:
         in_topic = self._config["in_topic"]
         in_url = f"{server_url}/{in_topic}"
 
-        clean_msg = str(message or "").strip()
+        clean_msg = _redact_text_secrets(str(message or "").strip())
         if len(clean_msg) > max_len:
             clean_msg = clean_msg[: max_len - 3] + "..."
 
         payload: dict[str, Any] = {
             "topic": out_topic,
-            "title": str(title or "AI 工作台进度通知").strip()[:80],
+            "title": _redact_text_secrets(str(title or "AI 工作台进度通知").strip())[:80],
             "message": clean_msg or "任务状态已更新",
             "priority": priority,
         }
@@ -670,6 +679,16 @@ class NtfyService:
             }
 
         server_url = self._config["server_url"].rstrip("/")
+        if _is_public_ntfy_server(server_url) and not bool(self._config.get("allow_public_attachments", False)):
+            return {
+                "ok": False,
+                "blocked_public_server": True,
+                "size_bytes": size_bytes,
+                "message": (
+                    f"安全拦截：当前连接公网 {server_url}（无端到端加密），默认禁止直接上传成果压缩包。"
+                    f"请改用自建私有 ntfy 服务器，或在本地目录查看原件：{target}"
+                ),
+            }
         out_topic = self._config["out_topic"]
         upload_url = f"{server_url}/{out_topic}"
         safe_ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", target.name).strip("_") or "artifacts.zip"

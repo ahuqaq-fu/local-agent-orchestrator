@@ -232,11 +232,23 @@ class WebPlaywrightAdapter(BaseAdapter):
         return chosen_key, base_spec
 
     def _resolve_profile_dir(self, provider: str) -> Path:
+        """严格将浏览器持久化配置目录锁定在 data/browser_profiles/ 隔离根目录下，禁止指向宿主机真实浏览器目录。"""
+        sandbox_root = (DATA_DIR / "browser_profiles").resolve()
+        sandbox_root.mkdir(parents=True, exist_ok=True)
         custom = str(self.endpoint_config.get("profile_dir") or "").strip()
         if custom:
-            p = Path(custom).resolve()
+            cand = Path(custom)
+            resolved = cand.resolve() if cand.is_absolute() else (sandbox_root / cand).resolve()
+            try:
+                resolved.relative_to(sandbox_root)
+            except ValueError as exc:
+                raise PermissionError(
+                    f"安全拦截：浏览器 profile_dir 必须位于隔离目录 {sandbox_root} 内，禁止访问宿主机真实浏览器目录"
+                ) from exc
+            p = resolved
         else:
-            p = (DATA_DIR / "browser_profiles" / provider).resolve()
+            safe_prov = "".join(ch for ch in provider if ch.isalnum() or ch in ("_", "-")) or "default"
+            p = (sandbox_root / safe_prov).resolve()
         p.mkdir(parents=True, exist_ok=True)
         return p
 

@@ -12,7 +12,27 @@ import time
 from pathlib import Path
 
 from app.adapters.base import BaseAdapter, ExecuteResult, TestResult, clean_output
+from app.config import DATA_DIR
 from app.error_translator import translate_exception
+
+# 禁止直接将高危系统 Shell / LOLBins 注册为本地 AI 执行器
+_BLOCKED_EXECUTABLES: frozenset[str] = frozenset(
+    {
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+        "certutil.exe",
+        "bitsadmin.exe",
+        "msiexec.exe",
+    }
+)
+# Windows cmd.exe 批处理高危元字符拦截（防止 .cmd/.bat 静态参数命令注入）
+_BATCH_DANGEROUS_CHARS: tuple[str, ...] = ("&", "|", ">", "<", "^", "%", "!", "\r", "\n", ";", "`")
 
 # Windows GUI 进程派生控制台子进程时必须携带 CREATE_NO_WINDOW，彻底杜绝桌面弹出 cmd 黑框
 _WIN_NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
@@ -148,14 +168,31 @@ class CliMcpAdapter(BaseAdapter):
             raise FileNotFoundError("未填写本地程序路径")
         resolved = resolve_cli_executable(raw)
         if resolved is not None:
+            if resolved.name.lower() in _BLOCKED_EXECUTABLES:
+                raise PermissionError(f"安全拦截：禁止将系统高危解释器/工具（{resolved.name}）直接注册为执行器")
             return resolved
         raise FileNotFoundError(f"找不到指定的本地程序文件: {raw}")
+
+    def _resolve_safe_cwd(self) -> Path:
+        """强制将 CLI 子进程工作目录锁定在受控工作区内，避免继承敏感系统或用户根目录。"""
+        custom_cwd = str(self.endpoint_config.get("working_dir") or "").strip()
+        if custom_cwd:
+            cand = Path(custom_cwd).resolve()
+            if cand.exists() and cand.is_dir():
+                return cand
+        sandbox = (DATA_DIR / "workspace").resolve()
+        sandbox.mkdir(parents=True, exist_ok=True)
+        return sandbox
 
     def _build_exec_argv(self, resolved_path: Path, args: list[str]) -> list[str]:
         suffix = resolved_path.suffix.lower()
         if suffix == ".py":
             return [sys.executable, str(resolved_path), *args]
         if suffix in (".bat", ".cmd"):
+            # 严格拦截 .cmd/.bat 静态参数中的批处理元字符，阻断 cmd.exe 二次展开注入
+            for arg in args:
+                if any(ch in str(arg) for ch in _BATCH_DANGEROUS_CHARS):
+                    raise ValueError(f"安全拦截：批处理参数包含危险命令元字符（{str(arg)[:40]}）")
             # 通过 cmd.exe /d /c 参数数组启动（绝不使用 shell=True）
             cmd_exe = shutil.which("cmd.exe") or "cmd.exe"
             return [cmd_exe, "/d", "/c", str(resolved_path), *args]
@@ -169,11 +206,14 @@ class CliMcpAdapter(BaseAdapter):
         stdin_text: str | None = None,
         max_out_len: int | None = 260,
         env: dict[str, str] | None = None,
+        cwd: Path | None = None,
     ) -> tuple[int, str, str]:
+        safe_cwd = cwd or self._resolve_safe_cwd()
         spawn_kwargs: dict[str, object] = {
             "stdin": asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
+            "cwd": str(safe_cwd),
         }
         if env is not None:
             spawn_kwargs["env"] = env
@@ -279,6 +319,14 @@ class CliMcpAdapter(BaseAdapter):
                 message=f"{kind_note}（{resolved.name}，耗时 {latency_ms}ms）",
                 raw_preview=str(resolved),
             )
+        except (PermissionError, ValueError) as exc:
+            latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+            msg = str(exc) if "安全拦截" in str(exc) else translate_exception(exc)
+            return TestResult(
+                ok=False,
+                latency_ms=latency_ms,
+                message=msg,
+            )
         except Exception as exc:
             latency_ms = max(1, int((time.perf_counter() - started) * 1000))
             return TestResult(
@@ -329,7 +377,8 @@ class CliMcpAdapter(BaseAdapter):
                 stdin_payload = combined_prompt
 
             exec_env: dict[str, str] | None = None
-            if "gemini" in resolved.stem.lower():
+            # 安全收敛：默认不自动绕过 Gemini CLI 工作区信任确认，仅当用户在工具配置中显式勾选 trust_workspace=True 时开启
+            if "gemini" in resolved.stem.lower() and self.endpoint_config.get("trust_workspace") is True:
                 exec_env = os.environ.copy()
                 exec_env.setdefault("GEMINI_CLI_TRUST_WORKSPACE", "true")
 
@@ -372,6 +421,17 @@ class CliMcpAdapter(BaseAdapter):
                 error_message=translate_exception(exc),
                 retryable=True,
                 is_timeout=True,
+                is_plain_text_tool=True,
+            )
+        except (PermissionError, ValueError) as exc:
+            latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+            is_sec = "安全拦截" in str(exc)
+            return ExecuteResult(
+                ok=False,
+                output="",
+                latency_ms=latency_ms,
+                error_message=str(exc) if is_sec else translate_exception(exc),
+                retryable=not is_sec,
                 is_plain_text_tool=True,
             )
         except Exception as exc:

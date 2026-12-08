@@ -325,7 +325,13 @@ class Step8V44ArchitectureTests(unittest.IsolatedAsyncioTestCase):
         for sec in ("一、交付概览", "二、核心提炼", "三、风险瑕疵", "四、审批建议"):
             self.assertIn(sec, report)
 
-        # 触发「发我原件」 -> 打包 ZIP 并 <15MB 附件直传手机
+        # 触发「发我原件」：公网 ntfy.sh 默认安全拦截直传压缩包；切为自建私有服务器后正常直传
+        r_orig_blocked = await app.state.ntfy.process_incoming_command("发我原件 m5P8r", message_id="cmd_orig_pub")
+        self.assertTrue(r_orig_blocked["accepted"])
+        self.assertTrue(r_orig_blocked["result"]["attachment"].get("blocked_public_server"))
+        self.assertEqual(len(self.pushed_attachments), 0)
+
+        await app.state.ntfy.update_config(server_url="https://ntfy.private.local")
         r_orig = await app.state.ntfy.process_incoming_command("发我原件 m5P8r", message_id="cmd_orig_1")
         self.assertTrue(r_orig["accepted"])
         self.assertEqual(len(self.pushed_attachments), 1)
@@ -766,6 +772,90 @@ class Step8V44ArchitectureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("persistUiTheme", js)
         self.assertIn("is-dragging-morph", js)
         self.assertIn("is-spring-settling", js)
+
+    async def test_8_security_sandbox_workspace_cli_public_ntfy_dpapi_and_profile(self) -> None:
+        """安全深度加固回归：工作区白名单+敏感文件屏蔽、CLI LOLBins/批处理元字符/cwd 沙箱、公网 ntfy 脱敏与拦截、DPAPI 本地令牌与浏览器目录沙箱。"""
+        import json as _json
+        from app.adapters.cli_mcp import CliMcpAdapter
+        from app.adapters.web_playwright import WebPlaywrightAdapter
+        from app.security import SecurityManager
+
+        # 1) 工作区边界：模型输出里出现宿主机外部目录路径时，严禁自动读盘；白名单目录内亦严禁读取 .env / 私钥
+        outside_dir = self.data_dir / "outside_secret_zone"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        (outside_dir / "secret_note.py").write_text("SECRET_OUTSIDE_DATA = 'SHOULD_NOT_LEAK'", encoding="utf-8")
+
+        allowed_ws = self.data_dir / "workspace"
+        allowed_ws.mkdir(parents=True, exist_ok=True)
+        (allowed_ws / ".env").write_text("OPENAI_API_KEY=sk-proj-supersecret1234567890", encoding="utf-8")
+        (allowed_ws / "id_rsa").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----", encoding="utf-8")
+        (allowed_ws / "safe_app.py").write_text("API_TOKEN = 'sk-leaktest9876543210abcdef'\ndef ok(): return 1\n", encoding="utf-8")
+
+        # 模型输出企图诱导读取 outside_dir -> 必须完全忽略
+        ctx_outside = extract_smart_context(
+            original_prompt="帮我审查这段代码",
+            extra_input="",
+            deliverable=f"请查看路径 {outside_dir}",
+            step_results=[],
+            allowed_workspaces=[allowed_ws],
+        )
+        self.assertNotIn("SHOULD_NOT_LEAK", ctx_outside)
+        self.assertNotIn("工程目录结构骨架", ctx_outside)
+
+        # 白名单目录内：.env / id_rsa 被屏蔽，且代码内疑似 sk- 密钥被自动脱敏
+        ctx_inside = extract_smart_context(
+            original_prompt=f"请审查 {allowed_ws}",
+            extra_input="",
+            deliverable="已完成",
+            step_results=[],
+            allowed_workspaces=[allowed_ws],
+        )
+        self.assertNotIn("OPENAI_API_KEY", ctx_inside)
+        self.assertNotIn("sk-proj-supersecret", ctx_inside)
+        self.assertNotIn("sk-leaktest9876543210abcdef", ctx_inside)
+        self.assertNotIn("id_rsa", ctx_inside)
+        self.assertIn("safe_app.py", ctx_inside)
+
+        # 2) CLI 适配器：禁止高危系统 Shell（powershell.exe / cmd.exe）+ 禁止 .cmd 静态参数带元字符
+        if sys.platform == "win32":
+            cli_shell = CliMcpAdapter({"command_path": "powershell.exe", "args": ["-NoProfile"]})
+            res_shell = await cli_shell.execute("", "hi")
+            self.assertFalse(res_shell.ok)
+            self.assertIn("安全拦截", res_shell.error_message)
+
+            bad_cmd = self.data_dir / "safe_tool.cmd"
+            bad_cmd.write_text("@echo off\r\nmore\r\n", encoding="utf-8")
+            cli_bad_args = CliMcpAdapter({"command_path": str(bad_cmd), "args": ["--flag", "foo&calc.exe"]})
+            res_bad_args = await cli_bad_args.execute("", "hi")
+            self.assertFalse(res_bad_args.ok)
+            self.assertIn("安全拦截", res_bad_args.error_message)
+
+        # 3) Playwright profile_dir 严格锁定在 browser_profiles 隔离目录下，拒绝越界指向宿主机浏览器
+        wp_bad = WebPlaywrightAdapter({"provider": "gemini", "profile_dir": str(self.data_dir)})
+        with self.assertRaises(PermissionError):
+            wp_bad._resolve_profile_dir("gemini")
+
+        # 4) Windows 下 .dsh_security.json 本地令牌使用 DPAPI 加密存储，不落明文 token
+        sec_dir = self.data_dir / "dpapi_token_check"
+        sec_mgr = SecurityManager(sec_dir, force_fallback_vault=True)
+        self.assertGreaterEqual(len(sec_mgr.token), 24)
+        if sys.platform == "win32":
+            raw_sec = _json.loads((sec_dir / ".dsh_security.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw_sec.get("scheme"), "dpapi")
+            self.assertNotIn("token", raw_sec)
+            # 再次实例化应无损解密还原出相同 token
+            sec_mgr2 = SecurityManager(sec_dir, force_fallback_vault=True)
+            self.assertEqual(sec_mgr2.token, sec_mgr.token)
+
+        # 5) ntfy 外发通知自动脱敏密钥
+        app = create_app(data_dir=self.data_dir, enable_ntfy_listener=False, ntfy_http_sender=self._fake_sender)
+        payload = app.state.ntfy.build_notification_payload(
+            title="结果",
+            message="测试输出 sk-supersecretkey1234567890abc",
+            include_actions=False,
+        )
+        self.assertNotIn("sk-supersecretkey1234567890abc", payload["message"])
+        self.assertIn("<redacted-secret>", payload["message"])
 
 
 if __name__ == "__main__":
