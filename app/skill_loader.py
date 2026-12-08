@@ -15,10 +15,9 @@ MAX_SKILL_CHARS = 12000
 
 
 def get_custom_skill_dirs(extra_dirs: list[Path | str] | None = None) -> list[Path]:
-    """返回可扫描的本地自定义技能目录（.dsh/skills、桌面 skills 及显式传入目录）。"""
+    """返回可扫描的本地自定义技能目录（桌面 skills 及显式传入目录；不再自动混入无关的 .dsh/skills 外部技能）。"""
     home = Path.home()
     candidates: list[Path] = [
-        home / ".dsh" / "skills",
         home / "Desktop" / "skills",
         home / "桌面" / "skills",
     ]
@@ -58,17 +57,27 @@ STANDARD_ROLE_SKILL_ORDER: tuple[str, ...] = (
     "04_reviewer_pro.md",
 )
 
+# 隐藏独立协调员提示词与已淘汰的旧版 3 步模板，保持步骤指南下拉列表干净聚焦
+HIDDEN_BUILTIN_SKILLS: frozenset[str] = frozenset(
+    {
+        "00_dsh_coordinator.md",
+        "01_planner.md",
+        "02_executor.md",
+        "03_reviewer.md",
+    }
+)
+
 
 def list_available_skills(
     *,
     builtin_dir: Path | None = None,
     extra_dirs: list[Path | str] | None = None,
 ) -> list[dict[str, Any]]:
-    """扫描内置 skills_builtin/ 及本机自定义技能目录中的所有业务岗位 .md 技能说明书（过滤独立协调员 dsh 提示词）。"""
+    """扫描内置 skills_builtin/ 及本机自定义技能目录中的业务岗位 .md 技能说明书（过滤协调员与已淘汰旧模板）。"""
     items: list[dict[str, Any]] = []
     b_dir = (builtin_dir or SKILLS_BUILTIN_DIR).resolve()
     if b_dir.exists() and b_dir.is_dir():
-        all_mds = [md for md in sorted(b_dir.glob("*.md")) if md.name != "00_dsh_coordinator.md"]
+        all_mds = [md for md in sorted(b_dir.glob("*.md")) if md.name not in HIDDEN_BUILTIN_SKILLS]
         priority_map = {name: i for i, name in enumerate(STANDARD_ROLE_SKILL_ORDER)}
         all_mds.sort(key=lambda p: (priority_map.get(p.name, 99), p.name))
         for md in all_mds:

@@ -550,11 +550,16 @@ class Step2AcceptanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Ollama 本地免费模型", presets_by_name)
             self.assertEqual(presets_by_name["Ollama 本地免费模型"]["base_url"], "http://127.0.0.1:11434/v1")
 
-            # 6.2 验证 /api/workflows/skills 扫描出 3 套内置技能书
+            # 6.2 验证 /api/workflows/skills 仅暴露 4 套标准业务岗位说明书（隐藏已淘汰旧 3 步模板）
             r_skills = await client.get("/api/workflows/skills", headers=headers)
             self.assertEqual(r_skills.status_code, 200)
             skill_files = {s["file_name"] for s in r_skills.json()["skills"]}
-            self.assertTrue({"01_planner.md", "02_executor.md", "03_reviewer.md"}.issubset(skill_files))
+            self.assertTrue(
+                {"01_requirement_analyst.md", "02_worker.md", "03_copy_editor.md", "04_reviewer_pro.md"}.issubset(
+                    skill_files
+                )
+            )
+            self.assertTrue({"01_planner.md", "02_executor.md", "03_reviewer.md"}.isdisjoint(skill_files))
 
             # 6.3 派发任务并验证 data/任务进度看板.md 自动生成且含只读声明与摘要
             r_run = await client.post(
