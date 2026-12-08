@@ -13,7 +13,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
-from app.config import BASE_DIR, DATA_DIR, DB_PATH, HOST, PORT, SECURITY_FILE_PATH
+from app.config import APP_VERSION, BASE_DIR, DATA_DIR, DB_PATH, HOST, PORT, SECURITY_FILE_PATH
 
 WINDOW_TITLE = "mobirail"
 APP_USER_MODEL_ID = "MobiRail.Desktop.App"
@@ -167,7 +167,7 @@ class _NativeTrayController:
 
             tray = WinForms.NotifyIcon()
             tray.Icon = icon_obj
-            tray.Text = "mobirail v1.0.0（后台挂活中）"
+            tray.Text = f"mobirail v{APP_VERSION}（后台挂活中）"
             tray.Visible = True
 
             menu = WinForms.ContextMenuStrip()
@@ -388,7 +388,7 @@ def main(argv: list[str] | None = None) -> None:
         from app.main import app
 
         print("=" * 60)
-        print("  mobirail v1.0.0（正式第一版）")
+        print(f"  mobirail v{APP_VERSION}")
         print("=" * 60)
         print(f"  访问地址 : {url}")
         print(f"  数据目录 : {DATA_DIR}")

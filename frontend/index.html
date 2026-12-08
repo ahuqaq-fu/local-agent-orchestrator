@@ -17,7 +17,7 @@
         <div class="brand-meta">
           <div class="brand-title-row">
             <h1 class="brand-title">mobirail</h1>
-            <span class="neo-badge badge-sun">v1.0.0 正式版</span>
+            <span class="neo-badge badge-sun" id="appVersionBadge">正式版</span>
           </div>
           <div class="engine-pill">
             <span class="pulse-dot"></span>
@@ -97,6 +97,8 @@
               <button type="button" class="btn-neo btn-neo-sky hidden" id="plRetryBtn">重跑这一步</button>
               <button type="button" class="btn-neo btn-neo-danger hidden" id="plStopBtn">紧急停止</button>
               <button type="button" class="btn-neo btn-neo-soft btn-sm" id="plManageStepsBtn">展开编排工作台</button>
+              <button type="button" class="btn-neo btn-neo-soft btn-sm" id="plRollbackBtn" disabled title="退回当前活跃任务的上一执行环节（仅步骤 ≥ 2 且运行/等待/暂停中可用）">返回上一环节</button>
+              <button type="button" class="btn-neo btn-neo-abort btn-sm" id="plAbortBtn" disabled title="二次确认后立即中止当前正在查看的活跃任务">任务中断</button>
             </div>
           </div>
         </section>
@@ -510,9 +512,28 @@
         <p class="hint-text" style="margin-top:8px">提示：任意界面下均可随时按 <strong>Ctrl + Shift + D</strong> 或点击右上角切换胶囊一键切换。</p>
 
         <div class="settings-divider"></div>
+        <div class="settings-label">视觉风格</div>
+        <div class="view-mode-radios" role="radiogroup" aria-label="视觉风格">
+          <label class="mode-radio-card active" id="radioCardThemeComic">
+            <input type="radio" name="ui_theme" value="comic" checked />
+            <div>
+              <div class="mode-radio-title">漫画手绘风（默认）</div>
+              <div class="mode-radio-desc">粗黑描边 · 高饱和积木撞色 · 偏移硬投影</div>
+            </div>
+          </label>
+          <label class="mode-radio-card" id="radioCardThemeMinimal">
+            <input type="radio" name="ui_theme" value="minimal" />
+            <div>
+              <div class="mode-radio-title">极简工业风</div>
+              <div class="mode-radio-desc">温润纸感底色 · 1px 发丝边框 · 克制炭黑与工业蓝</div>
+            </div>
+          </label>
+        </div>
+
+        <div class="settings-divider"></div>
         <div class="settings-label">版本信息与手动检查更新</div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-          <span class="hint-text" id="updateCheckHint" style="margin:0">当前正式版：v1.0.0（默认离线，仅点击时联网查询）</span>
+          <span class="hint-text" id="updateCheckHint" style="margin:0">正在读取当前版本信息...</span>
           <button type="button" class="btn-neo btn-neo-sky btn-xs" id="checkUpdateBtn">检查新版本</button>
         </div>
 

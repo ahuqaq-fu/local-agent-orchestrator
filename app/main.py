@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.config import FRONTEND_DIR, HOST, PORT, resolve_data_dir
+from app.config import APP_VERSION, FRONTEND_DIR, HOST, PORT, resolve_data_dir
 from app.database import Database
 from app.dsh_coordinator import DshCoordinator
 from app.ntfy_service import HttpSender, NtfyService
@@ -48,7 +48,7 @@ def create_app(
 
     app = FastAPI(
         title="mobirail",
-        version="1.0.0",
+        version=APP_VERSION,
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
@@ -148,7 +148,7 @@ def create_app(
 
     @app.get("/health")
     async def health() -> dict[str, object]:
-        return {"ok": True, "host": HOST, "port": PORT, "version": "1.0.0"}
+        return {"ok": True, "host": HOST, "port": PORT, "version": APP_VERSION}
 
     @app.post("/internal/show-window")
     async def internal_show_window() -> dict[str, object]:

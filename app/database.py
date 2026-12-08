@@ -207,6 +207,9 @@ class Database:
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES ('view_mode', 'pipeline');"
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES ('ui_theme', 'comic');"
+            )
             # 零硬编码安全原则：绝不写入任何固定默认 PIN；清理旧表残留，仅迁移用户曾自定义过的非弱口令至 user_settings
             legacy_pin_row = conn.execute(
                 "SELECT value FROM settings WHERE key = 'remote_pin';"

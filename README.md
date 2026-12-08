@@ -4,12 +4,12 @@
 
 ---
 
-## ⬇️ 直接下载正式第一版（v1.0.0 · Windows 64 位）
+## ⬇️ 直接下载最新正式版（v1.0.1 · Windows 64 位）
 
-- **正式第一版 Release 页面（含标准安装版 `.exe`）**：
-  https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/tag/v1.0.0
+- **最新正式版 Release 页面（含标准安装版 `.exe`）**：
+  https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/tag/v1.0.1
 - **标准安装版直链（推荐，双击安装）**：
-  https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/download/v1.0.0/mobirail-Setup-v1.0.0.exe
+  https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/download/v1.0.1/mobirail-Setup-v1.0.1.exe
 
 > **数据保护**：所有历史问题、成果档案与用户配置默认保存在 `%LOCALAPPDATA%\LocalAgentOrchestrator\data\`，覆盖升级不会丢失数据。
 

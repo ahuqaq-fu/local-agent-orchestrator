@@ -1046,7 +1046,7 @@
   // -------- 流水线步骤流区：三层渐进式披露 + 全链路拖拽 + FLIP 丝滑重排 --------
   function clearSlotDropHighlights() {
     document.querySelectorAll(".slot-card").forEach((c) => {
-      c.classList.remove("drop-valid", "drop-invalid", "drop-reorder");
+      c.classList.remove("drop-valid", "drop-invalid", "drop-reorder", "is-drop-placeholder");
     });
   }
 
@@ -1251,23 +1251,93 @@
           e.preventDefault();
           return;
         }
-        state.dragPayload = { type: "slot", index: idx };
-        card.classList.add("dragging");
+        const slotsBox = $("workflowSlots");
+        const curIdx = Array.from(slotsBox.querySelectorAll(".slot-card")).indexOf(card);
+        state.dragPayload = {
+          type: "slot",
+          index: curIdx >= 0 ? curIdx : idx,
+          startIndex: curIdx >= 0 ? curIdx : idx,
+          slotKey: card.getAttribute("data-flip-id") || "",
+          moved: false,
+        };
+        card.classList.add("dragging", "is-dragging-morph");
+        slotsBox.classList.add("is-dragging-slots");
         e.dataTransfer.effectAllowed = "move";
-        e.dataTransfer.setData("text/plain", `slot:${idx}`);
+        e.dataTransfer.setData("text/plain", `slot:${state.dragPayload.index}`);
       });
 
-      card.addEventListener("dragend", () => {
-        card.classList.remove("dragging");
+      card.addEventListener("dragend", async () => {
+        const slotsBox = $("workflowSlots");
+        const payload = state.dragPayload;
+        const settledKey = payload && payload.type === "slot" ? payload.slotKey : "";
+        const didMove = Boolean(payload && payload.type === "slot" && payload.moved);
+        card.classList.remove("dragging", "is-dragging-morph", "is-drop-placeholder");
+        slotsBox.classList.remove("is-dragging-slots");
         state.dragPayload = null;
         clearSlotDropHighlights();
+
+        if (didMove) {
+          renderSlots(false);
+          renderPipelineView();
+          const settledEl = settledKey ? slotsBox.querySelector(`[data-flip-id="${CSS.escape(settledKey)}"]`) : null;
+          if (settledEl) {
+            settledEl.classList.add("is-spring-settling");
+            setTimeout(() => settledEl.classList.remove("is-spring-settling"), 260);
+          }
+          await saveSlotsSilently(false).catch(() => {});
+          showToast("已调整步骤顺序并同步至后端队列", "info", 2200);
+        } else {
+          card.classList.add("is-spring-settling");
+          setTimeout(() => card.classList.remove("is-spring-settling"), 260);
+        }
       });
 
       card.addEventListener("dragover", (e) => {
         e.preventDefault();
         if (!state.dragPayload) return;
         if (state.dragPayload.type === "slot") {
-          if (state.dragPayload.index !== idx) card.classList.add("drop-reorder");
+          const slotsBox = $("workflowSlots");
+          const draggingCard = slotsBox.querySelector(".slot-card.is-dragging-morph");
+          if (!draggingCard || draggingCard === card) return;
+
+          const rect = card.getBoundingClientRect();
+          const allCards = Array.from(slotsBox.querySelectorAll(".slot-card"));
+          const fromIdx = allCards.indexOf(draggingCard);
+          const toIdx = allCards.indexOf(card);
+          if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+
+          // 跨越相邻方格中线时，用 FLIP 硬件加速让位重排
+          const midY = rect.top + rect.height / 2;
+          const midX = rect.left + rect.width / 2;
+          const isVertical = Math.abs(draggingCard.getBoundingClientRect().top - rect.top) > 10;
+          const crossed = isVertical
+            ? (fromIdx < toIdx ? e.clientY >= midY : e.clientY <= midY)
+            : (fromIdx < toIdx ? e.clientX >= midX : e.clientX <= midX);
+
+          card.classList.add("drop-reorder", "is-drop-placeholder");
+          if (!crossed) return;
+
+          FLIP.capture("#workflowSlots [data-flip-id]");
+          if (fromIdx < toIdx) {
+            slotsBox.insertBefore(draggingCard, card.nextSibling);
+          } else {
+            slotsBox.insertBefore(draggingCard, card);
+          }
+          const [movedSlot] = state.slots.splice(fromIdx, 1);
+          state.slots.splice(toIdx, 0, movedSlot);
+          state.dragPayload.index = toIdx;
+          state.dragPayload.moved = true;
+
+          // 实时刷新可见序号标签
+          slotsBox.querySelectorAll(".slot-card").forEach((el, i) => {
+            const badge = el.querySelector(".slot-num-badge");
+            if (badge) badge.textContent = String(i + 1).padStart(2, "0");
+          });
+
+          FLIP.play("#workflowSlots [data-flip-id]", {
+            duration: 220,
+            easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+          });
           return;
         }
         if (state.dragPayload.type === "agent") {
@@ -1278,7 +1348,7 @@
       });
 
       card.addEventListener("dragleave", () => {
-        card.classList.remove("drop-valid", "drop-invalid", "drop-reorder");
+        card.classList.remove("drop-valid", "drop-invalid", "drop-reorder", "is-drop-placeholder");
       });
 
       card.addEventListener("drop", async (e) => {
@@ -1288,13 +1358,17 @@
         if (!payload) return;
 
         if (payload.type === "slot") {
-          if (payload.index === idx) return;
-          const [moved] = state.slots.splice(payload.index, 1);
-          state.slots.splice(idx, 0, moved);
-          renderSlots(true);
-          renderPipelineView();
-          await saveSlotsSilently(false).catch(() => {});
-          showToast("已调整步骤顺序并同步至后端队列", "info", 2200);
+          // 顺序已在 dragover 跨越中线时通过 FLIP 实时交换；若未跨越但直接松手在目标卡片上，补齐交换
+          const slotsBox = $("workflowSlots");
+          const draggingCard = slotsBox.querySelector(".slot-card.is-dragging-morph");
+          const allCards = Array.from(slotsBox.querySelectorAll(".slot-card"));
+          const fromIdx = draggingCard ? allCards.indexOf(draggingCard) : payload.index;
+          const toIdx = allCards.indexOf(card);
+          if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
+            const [moved] = state.slots.splice(fromIdx, 1);
+            state.slots.splice(toIdx, 0, moved);
+            payload.moved = true;
+          }
           return;
         }
 
@@ -1452,6 +1526,7 @@
     $("runTaskBtn").disabled = active;
     $("forceStopTaskBtn").classList.toggle("hidden", !active);
     $("approveTaskBtn").classList.toggle("hidden", status !== "waiting_approval");
+    syncTaskControlButtons();
   }
 
   function initWorkbench() {
@@ -1877,12 +1952,88 @@
     }
   }
 
+  function applyUiTheme(theme) {
+    const resolved = theme === "minimal" ? "minimal" : "comic";
+    state.uiTheme = resolved;
+    document.documentElement.dataset.theme = resolved;
+    document.querySelectorAll('input[name="ui_theme"]').forEach((r) => {
+      r.checked = r.value === resolved;
+    });
+    if ($("radioCardThemeComic")) $("radioCardThemeComic").classList.toggle("active", resolved === "comic");
+    if ($("radioCardThemeMinimal")) $("radioCardThemeMinimal").classList.toggle("active", resolved === "minimal");
+  }
+
+  async function persistUiTheme(theme) {
+    const resolved = theme === "minimal" ? "minimal" : "comic";
+    applyUiTheme(resolved);
+    try {
+      await apiFetch("/api/settings", { method: "POST", body: JSON.stringify({ ui_theme: resolved }) });
+      showToast(resolved === "minimal" ? "已切换至「极简工业风」视觉风格" : "已切换至「漫画手绘风」视觉风格", "info", 2200);
+    } catch (err) {
+      showToast(`保存视觉风格失败：${err.message}`, "error");
+    }
+  }
+
+  async function loadSystemInfo() {
+    try {
+      const info = await apiFetch("/api/system/info");
+      const ver = String(info?.version || "").trim();
+      if (ver) {
+        state.appVersion = ver;
+        if ($("appVersionBadge")) $("appVersionBadge").textContent = `v${ver} 正式版`;
+        if ($("updateCheckHint")) {
+          $("updateCheckHint").textContent = `当前正式版：v${ver}（默认离线，仅点击时联网查询）`;
+        }
+      }
+    } catch {
+      if ($("updateCheckHint")) $("updateCheckHint").textContent = "当前处于本地离线模式（点击右侧可手动检查更新）";
+    }
+  }
+
   async function loadSettings() {
     try {
       const cfg = await apiFetch("/api/settings");
       applyViewMode(cfg.view_mode || "pipeline");
+      applyUiTheme(cfg.ui_theme || (cfg.settings && cfg.settings.ui_theme) || "comic");
     } catch {
       applyViewMode("pipeline");
+      applyUiTheme("comic");
+    }
+  }
+
+  let abortConfirmTimer = null;
+  let abortConfirmRemaining = 0;
+
+  function resetAbortConfirmState() {
+    if (abortConfirmTimer) {
+      clearInterval(abortConfirmTimer);
+      abortConfirmTimer = null;
+    }
+    abortConfirmRemaining = 0;
+    const btn = $("plAbortBtn");
+    if (btn) {
+      btn.classList.remove("is-confirming");
+      btn.textContent = "任务中断";
+    }
+  }
+
+  function syncTaskControlButtons() {
+    const rollbackBtn = $("plRollbackBtn");
+    const abortBtn = $("plAbortBtn");
+    const task = state.activeTaskData;
+    const hasTask = Boolean(state.activeTaskId && task);
+    const st = String(task?.status || state.activeTaskStatus || "").toLowerCase();
+    const slots = state.slots || [];
+    const curIdx = hasTask && task.current_slot_id ? slots.findIndex((s) => s.slot_id === task.current_slot_id) : -1;
+    const stepOrder = curIdx >= 0 ? curIdx + 1 : Math.max(0, (task?.step_results || []).length);
+
+    const canRollback = hasTask && ["running", "waiting_approval", "paused"].includes(st) && stepOrder > 1;
+    const canAbort = hasTask && ["running", "queued", "waiting_approval"].includes(st);
+
+    if (rollbackBtn) rollbackBtn.disabled = !canRollback;
+    if (abortBtn) {
+      abortBtn.disabled = !canAbort;
+      if (!canAbort) resetAbortConfirmState();
     }
   }
 
@@ -1938,6 +2089,7 @@
     $("plRejectBtn").classList.toggle("hidden", upperStatus !== "WAITING_APPROVAL");
     $("plRetryBtn").classList.toggle("hidden", !["FAILED", "STOPPED"].includes(upperStatus));
     $("plArchiveBtn").classList.toggle("hidden", upperStatus !== "COMPLETED");
+    syncTaskControlButtons();
 
     $("plStepSummaryHint").textContent = `共 ${slots.length} 个接力步骤`;
     const lane = $("plRelayLane");
@@ -2037,6 +2189,72 @@
     document.querySelectorAll('input[name="view_mode"]').forEach((radio) => {
       radio.addEventListener("change", () => { if (radio.checked) persistViewMode(radio.value); });
     });
+    document.querySelectorAll('input[name="ui_theme"]').forEach((radio) => {
+      radio.addEventListener("change", () => { if (radio.checked) persistUiTheme(radio.value); });
+    });
+
+    if ($("plRollbackBtn")) {
+      $("plRollbackBtn").addEventListener("click", async () => {
+        const tid = state.activeTaskId;
+        if (!tid) return;
+        const btn = $("plRollbackBtn");
+        btn.disabled = true;
+        try {
+          const res = await apiFetch(`/api/tasks/${encodeURIComponent(tid)}/rollback`, {
+            method: "POST",
+            body: JSON.stringify({ target: `#${tid}` }),
+          });
+          showToast(res.message || `已定向触发任务 #${tid} 返回上一环节`, res.ok ? "success" : "info", 3400);
+          await openHistoryTask(tid).catch(() => {});
+          renderPipelineView();
+        } catch (err) {
+          showToast(`返回上一环节失败：${err.message}`, "error", 3600);
+        } finally {
+          syncTaskControlButtons();
+        }
+      });
+    }
+
+    if ($("plAbortBtn")) {
+      $("plAbortBtn").addEventListener("click", async () => {
+        const tid = state.activeTaskId;
+        const btn = $("plAbortBtn");
+        if (!tid || btn.disabled) return;
+
+        // 首次点击进入 3 秒二次确认防误触状态
+        if (abortConfirmRemaining <= 0) {
+          abortConfirmRemaining = 3;
+          btn.classList.add("is-confirming");
+          btn.textContent = `确认中断？(${abortConfirmRemaining}s)`;
+          abortConfirmTimer = setInterval(() => {
+            abortConfirmRemaining -= 1;
+            if (abortConfirmRemaining <= 0) {
+              resetAbortConfirmState();
+            } else {
+              btn.textContent = `确认中断？(${abortConfirmRemaining}s)`;
+            }
+          }, 1000);
+          return;
+        }
+
+        // 3 秒内再次点击：立即定向中断当前查看的活跃任务
+        resetAbortConfirmState();
+        btn.disabled = true;
+        try {
+          const res = await apiFetch(`/api/tasks/${encodeURIComponent(tid)}/force-stop`, {
+            method: "POST",
+            body: JSON.stringify({ target: `#${tid}` }),
+          });
+          showToast(res.message || `已定向中断任务 #${tid}`, "info", 3400);
+          await openHistoryTask(tid).catch(() => {});
+          renderPipelineView();
+        } catch (err) {
+          showToast(`任务中断失败：${err.message}`, "error", 3600);
+        } finally {
+          syncTaskControlButtons();
+        }
+      });
+    }
 
     $("plOpenAddToolBtn").addEventListener("click", () => { $("addToolModal").classList.remove("hidden"); switchAddToolTab("local"); });
     $("plManageStepsBtn").addEventListener("click", () => persistViewMode("developer"));
@@ -2304,7 +2522,7 @@
     initViewModeAndSettings();
 
     try {
-      await Promise.all([loadSettings(), loadPresets(), loadWorkbenchData(), loadHistoryTasks(), refreshNtfyPairing(), refreshDshStatus()]);
+      await Promise.all([loadSystemInfo(), loadSettings(), loadPresets(), loadWorkbenchData(), loadHistoryTasks(), refreshNtfyPairing(), refreshDshStatus()]);
       setInterval(() => {
         refreshDshStatus();
         apiFetch("/api/ntfy/pairing")

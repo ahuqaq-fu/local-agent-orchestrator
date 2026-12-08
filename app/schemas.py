@@ -272,15 +272,24 @@ class FetchModelsResponse(BaseModel):
 
 
 ViewMode = Literal["pipeline", "developer"]
+UiTheme = Literal["comic", "minimal"]
 
 
 class SettingsUpdateRequest(BaseModel):
-    view_mode: ViewMode = Field(..., description="界面视图模式：pipeline（流水线视图）或 developer（开发者看板）")
+    view_mode: ViewMode | None = Field(
+        default=None,
+        description="界面视图模式：pipeline（流水线视图）或 developer（开发者看板）",
+    )
+    ui_theme: UiTheme | None = Field(
+        default=None,
+        description="界面视觉风格：comic（漫画手绘风）或 minimal（极简工业风）",
+    )
 
 
 class SettingsResponse(BaseModel):
     ok: bool = True
     view_mode: ViewMode = "pipeline"
+    ui_theme: UiTheme = "comic"
     settings: dict[str, str] = Field(default_factory=dict)
 
 

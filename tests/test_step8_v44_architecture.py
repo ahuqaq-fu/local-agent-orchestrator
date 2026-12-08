@@ -638,7 +638,134 @@ class Step8V44ArchitectureTests(unittest.IsolatedAsyncioTestCase):
 
             r_upd = await client.get("/api/system/check-update", headers=headers)
             self.assertEqual(r_upd.status_code, 200)
-            self.assertEqual(r_upd.json()["current_version"], "1.0.0")
+            from app.config import APP_VERSION
+            self.assertEqual(r_upd.json()["current_version"], APP_VERSION)
+
+    async def test_7_v101_version_ssot_controls_theme_and_drag_morph(self) -> None:
+        """验收 v1.0.1 四项联动升级：单一版本真相源、定向回滚/中断接口、ui_theme 持久化及前端双风与拖拽形变动效。"""
+        from app.config import APP_VERSION
+        import app as app_pkg
+
+        self.assertEqual(app_pkg.__version__, APP_VERSION)
+        self.assertEqual(APP_VERSION, "1.0.1")
+
+        adapter = _DummyStepAdapter({})
+        app = create_app(
+            data_dir=self.data_dir,
+            enable_ntfy_listener=False,
+            adapter_factory=lambda _a, _k: adapter,
+            ntfy_http_sender=self._fake_sender,
+        )
+        app.state.db.create_agent(
+            agent_id="agent_v101",
+            display_name="V101测试工具",
+            adapter_type="official_api",
+            endpoint_config={"base_url": "https://api.example.com/v1", "model_name": "m"},
+            capabilities=["text", "reasoning", "coding"],
+        )
+        app.state.db.replace_workflow_slots(
+            "default",
+            [
+                {
+                    "slot_id": "slot_r1",
+                    "step_order": 1,
+                    "role_name": "需求分析员",
+                    "bound_agent_id": "agent_v101",
+                    "required_capabilities": ["reasoning"],
+                    "require_approval": False,
+                    "enabled": True,
+                },
+                {
+                    "slot_id": "slot_r2",
+                    "step_order": 2,
+                    "role_name": "工作实干家",
+                    "bound_agent_id": "agent_v101",
+                    "required_capabilities": ["coding"],
+                    "require_approval": True,
+                    "ask_popup": True,
+                    "timeout_skip_sec": 0,
+                    "enabled": True,
+                },
+            ],
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:12450") as client:
+            token = await self._get_token(client)
+            headers = {"X-DSH-Token": token}
+
+            # 1) 全量版本号单一真相源校验
+            r_health = await client.get("/health")
+            self.assertEqual(r_health.json()["version"], APP_VERSION)
+            r_info = await client.get("/api/system/info", headers=headers)
+            self.assertEqual(r_info.json()["version"], APP_VERSION)
+            r_upd = await client.get("/api/system/check-update", headers=headers)
+            self.assertEqual(r_upd.json()["current_version"], APP_VERSION)
+
+            # 2) ui_theme 持久化切换（comic <-> minimal，且不破坏 view_mode）
+            r_get0 = await client.get("/api/settings", headers=headers)
+            self.assertEqual(r_get0.status_code, 200)
+            self.assertEqual(r_get0.json()["ui_theme"], "comic")
+
+            r_set_min = await client.post("/api/settings", headers=headers, json={"ui_theme": "minimal"})
+            self.assertEqual(r_set_min.status_code, 200)
+            self.assertEqual(r_set_min.json()["ui_theme"], "minimal")
+            self.assertEqual(r_set_min.json()["view_mode"], "pipeline")
+
+            r_get1 = await client.get("/api/settings", headers=headers)
+            self.assertEqual(r_get1.json()["ui_theme"], "minimal")
+
+            # 3) 定向返回上一环节（步骤 >= 2）与定向中断，且不误伤并发的另一任务
+            rec1 = app.state.orchestrator.create_task(prompt="多任务A")
+            rec2 = app.state.orchestrator.create_task(prompt="多任务B")
+            t1_bg = asyncio.create_task(app.state.orchestrator.run_task(rec1["task_id"]))
+            t2_bg = asyncio.create_task(app.state.orchestrator.run_task(rec2["task_id"]))
+
+            # 等待两个任务都走到第 2 步 waiting_approval
+            for _ in range(40):
+                d1 = app.state.orchestrator.get_task_detail(rec1["task_id"])
+                d2 = app.state.orchestrator.get_task_detail(rec2["task_id"])
+                if d1["status"] == "waiting_approval" and d2["status"] == "waiting_approval":
+                    break
+                await asyncio.sleep(0.05)
+
+            # 仅对任务 A 调用回滚接口 -> 任务 A 回滚且不中断任务 B
+            r_rb = await client.post(f"/api/tasks/{rec1['task_id']}/rollback", headers=headers)
+            self.assertEqual(r_rb.status_code, 200)
+            self.assertTrue(r_rb.json()["ok"])
+            self.assertEqual(app.state.orchestrator.get_task_detail(rec2["task_id"])["status"], "waiting_approval")
+
+            # 仅对任务 B 调用定向中断 -> 任务 B 停止
+            r_stop_b = await client.post(f"/api/tasks/{rec2['task_id']}/force-stop", headers=headers)
+            self.assertEqual(r_stop_b.status_code, 200)
+            await asyncio.wait_for(t2_bg, timeout=5.0)
+            self.assertEqual(app.state.orchestrator.get_task_detail(rec2["task_id"])["status"], "stopped")
+
+            # 收尾停止任务 A
+            await client.post(f"/api/tasks/{rec1['task_id']}/force-stop", headers=headers)
+            await asyncio.wait_for(t1_bg, timeout=5.0)
+
+            # 导出 Markdown 页脚动态带出 APP_VERSION
+            r_exp = await client.get(f"/api/tasks/{rec2['task_id']}/export", headers=headers)
+            self.assertIn(f"mobirail v{APP_VERSION}", r_exp.text)
+
+        # 4) 前端关键元素、无硬编码 1.0.0、双视觉风格与拖拽形变动效静态验收
+        html = (PROJECT_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+        css = (PROJECT_ROOT / "frontend" / "style.css").read_text(encoding="utf-8")
+        js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+
+        self.assertNotIn("v1.0.0", html)
+        self.assertIn('id="plRollbackBtn"', html)
+        self.assertIn('id="plAbortBtn"', html)
+        self.assertIn('name="ui_theme"', html)
+        self.assertIn(':root[data-theme="minimal"]', css)
+        self.assertIn(".is-dragging-morph", css)
+        self.assertIn("slotSpringSettle", css)
+        self.assertIn("border-radius: 16px 6px 16px 6px", css)
+        self.assertIn("loadSystemInfo", js)
+        self.assertIn("persistUiTheme", js)
+        self.assertIn("is-dragging-morph", js)
+        self.assertIn("is-spring-settling", js)
 
 
 if __name__ == "__main__":

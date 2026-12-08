@@ -9,6 +9,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
+from app.config import APP_VERSION
 from app.orchestrator import WorkflowOrchestrator
 from app.schemas import TaskDetailResponse, TaskRunRequest, TaskSummaryItem
 from app.security import verify_local_token
@@ -79,9 +80,20 @@ async def approve_task(task_id: str, request: Request) -> dict[str, Any]:
 @router.post("/{task_id}/force-stop")
 async def force_stop_task(task_id: str, request: Request) -> dict[str, Any]:
     orch = _get_orchestrator(request)
-    if not orch.get_task_detail(task_id):
+    clean_id = task_id.lstrip("#").strip()
+    if not orch.get_task_detail(clean_id):
         raise HTTPException(status_code=404, detail="找不到对应的任务记录")
-    return await orch.force_stop_task(task_id)
+    return await orch.force_stop_task(clean_id)
+
+
+@router.post("/{task_id}/rollback")
+async def rollback_task(task_id: str, request: Request) -> dict[str, Any]:
+    """定向回滚指定活跃任务至上一环节（支持 #task_id 前缀，严禁误操作其他并发任务）。"""
+    orch = _get_orchestrator(request)
+    clean_id = task_id.lstrip("#").strip()
+    if not orch.get_task_detail(clean_id):
+        raise HTTPException(status_code=404, detail="找不到对应的任务记录")
+    return await orch.rollback_task(clean_id, source="desktop_ui")
 
 
 @router.delete("/{task_id}")
@@ -156,6 +168,7 @@ async def export_task_markdown(task_id: str, request: Request) -> PlainTextRespo
                     "",
                 ]
             )
+    lines.extend(["---", "", f"*由 mobirail v{APP_VERSION} 自动导出*", ""])
     md_text = "\n".join(lines)
     fname = quote(f"{task_id}_成果.md")
     return PlainTextResponse(

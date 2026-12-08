@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app.config import CAPABILITY_LABELS, HOST, PORT, PRESET_CATEGORIES, VENDOR_PRESETS
+from app.config import APP_VERSION, CAPABILITY_LABELS, HOST, PORT, PRESET_CATEGORIES, VENDOR_PRESETS
 from app.scanner import scan_local_services
 from app.schemas import PickFileResponse, ScanResponse
 from app.security import verify_local_token
@@ -57,7 +57,7 @@ async def get_system_info(request: Request) -> dict[str, Any]:
     db = request.app.state.db
     return {
         "ok": True,
-        "version": "1.0.0",
+        "version": APP_VERSION,
         "host": HOST,
         "port": PORT,
         "journal_mode": db.get_journal_mode(),
@@ -65,7 +65,6 @@ async def get_system_info(request: Request) -> dict[str, Any]:
     }
 
 
-APP_CURRENT_VERSION = "1.0.0"
 GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/ahuqaq-fu/local-agent-orchestrator/releases/latest"
 GITHUB_RELEASES_PAGE = "https://github.com/ahuqaq-fu/local-agent-orchestrator/releases"
 
@@ -82,44 +81,44 @@ async def check_for_updates() -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
             resp = await client.get(
                 GITHUB_LATEST_RELEASE_API,
-                headers={"Accept": "application/vnd.github+json", "User-Agent": "mobirail/1.0.0"},
+                headers={"Accept": "application/vnd.github+json", "User-Agent": f"mobirail/{APP_VERSION}"},
             )
         if resp.status_code >= 400:
             return {
                 "ok": False,
                 "offline": True,
-                "current_version": APP_CURRENT_VERSION,
-                "latest_version": APP_CURRENT_VERSION,
+                "current_version": APP_VERSION,
+                "latest_version": APP_VERSION,
                 "has_update": False,
                 "release_url": GITHUB_RELEASES_PAGE,
-                "message": f"暂无法获取远端版本信息（HTTP {resp.status_code}），当前运行 v{APP_CURRENT_VERSION}",
+                "message": f"暂无法获取远端版本信息（HTTP {resp.status_code}），当前运行 v{APP_VERSION}",
             }
         data = resp.json()
-        latest_tag = str(data.get("tag_name") or "").strip().lstrip("vV") or APP_CURRENT_VERSION
+        latest_tag = str(data.get("tag_name") or "").strip().lstrip("vV") or APP_VERSION
         html_url = str(data.get("html_url") or GITHUB_RELEASES_PAGE).strip()
-        has_update = _parse_semver_tuple(latest_tag) > _parse_semver_tuple(APP_CURRENT_VERSION)
+        has_update = _parse_semver_tuple(latest_tag) > _parse_semver_tuple(APP_VERSION)
         return {
             "ok": True,
             "offline": False,
-            "current_version": APP_CURRENT_VERSION,
+            "current_version": APP_VERSION,
             "latest_version": latest_tag,
             "has_update": has_update,
             "release_url": html_url,
             "message": (
-                f"发现新版本 v{latest_tag}（当前 v{APP_CURRENT_VERSION}），可前往 Releases 下载更新"
+                f"发现新版本 v{latest_tag}（当前 v{APP_VERSION}），可前往 Releases 下载更新"
                 if has_update
-                else f"当前已是最新正式版 v{APP_CURRENT_VERSION}"
+                else f"当前已是最新正式版 v{APP_VERSION}"
             ),
         }
     except Exception:
         return {
             "ok": False,
             "offline": True,
-            "current_version": APP_CURRENT_VERSION,
-            "latest_version": APP_CURRENT_VERSION,
+            "current_version": APP_VERSION,
+            "latest_version": APP_VERSION,
             "has_update": False,
             "release_url": GITHUB_RELEASES_PAGE,
-            "message": f"当前处于离线或网络受限环境，已安全跳过更新检查（当前版本 v{APP_CURRENT_VERSION}）",
+            "message": f"当前处于离线或网络受限环境，已安全跳过更新检查（当前版本 v{APP_VERSION}）",
         }
 
 

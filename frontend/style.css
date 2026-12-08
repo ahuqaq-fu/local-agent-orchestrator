@@ -1695,3 +1695,324 @@ body {
 .toast.success { background: var(--mint); color: var(--ink); box-shadow: 4px 4px 0px var(--ink); }
 .toast.error { background: var(--coral); color: #ffffff; box-shadow: 4px 4px 0px var(--ink); }
 .toast.info { background: var(--sky); color: var(--ink); box-shadow: 4px 4px 0px var(--ink); }
+
+/* ========== v1.0.1 任务总管「任务中断」警示控制按钮 ========== */
+.btn-neo-abort {
+  background: #fef2f2;
+  color: #dc2626;
+  border-color: #dc2626;
+}
+.btn-neo-abort:hover:not(:disabled) {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+.btn-neo-abort.is-confirming {
+  background: #dc2626;
+  color: #ffffff;
+  border-color: #991b1b;
+}
+.btn-neo:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+
+/* ========== v1.0.1 岗位卡片拖拽「形变 Morphing + 缩放 Scale + 弹簧回弹」物理动效 ========== */
+.slot-card {
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-radius 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease,
+    border-color 180ms ease;
+  will-change: transform, border-radius;
+}
+
+/* 抓取瞬间：被拖拽卡片浮起放大 + 非对称流线轮廓形变 + 投影拉深 */
+.slot-card.is-dragging-morph {
+  transform: scale(1.03);
+  border-radius: 16px 6px 16px 6px;
+  box-shadow: 6px 6px 0 #111111;
+  z-index: 20;
+  opacity: 0.96;
+}
+
+/* 拖拽期间：其余未拖拽兄弟卡片轻微退后，突出当前焦点 */
+#workflowSlots.is-dragging-slots .slot-card:not(.is-dragging-morph) {
+  transform: scale(0.985);
+  opacity: 0.86;
+}
+
+/* 目标插槽虚线占位高亮 */
+.slot-card.is-drop-placeholder,
+.slot-card.drop-reorder {
+  border-style: dashed !important;
+  border-radius: 14px;
+  background: rgba(37, 99, 235, 0.05);
+}
+
+@keyframes slotSpringSettle {
+  0% {
+    transform: scale(1.03);
+    border-radius: 16px 6px 16px 6px;
+  }
+  100% {
+    transform: scale(1);
+    border-radius: var(--radius-bento);
+  }
+}
+
+.slot-card.is-spring-settling {
+  animation: slotSpringSettle 240ms cubic-bezier(0.34, 1.45, 0.64, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slot-card,
+  .slot-card.is-dragging-morph,
+  .slot-card.is-spring-settling,
+  #workflowSlots.is-dragging-slots .slot-card:not(.is-dragging-morph) {
+    transition: none !important;
+    animation: none !important;
+    transform: none !important;
+  }
+}
+
+/* ========== v1.0.1 双视觉风格：极简工业风（Linear / Notion / Dieter Rams） ========== */
+:root[data-theme="minimal"] {
+  --bg-canvas: #f7f7f5;
+  --bg-surface: #ffffff;
+  --bg-subtle: #efefed;
+  --canvas: #f7f7f5;
+  --surface: #ffffff;
+  --surface-pure: #ffffff;
+  --ink: #18181b;
+  --text-sub: #52525b;
+  --text-muted: #71717a;
+
+  /* 克制炭黑与单一工业蓝指示色（零霓虹、零高饱和撞色） */
+  --sun: #efefed;
+  --coral: #fef2f2;
+  --sky: #eff6ff;
+  --mint: #f0fdf4;
+  --violet: #efefed;
+  --crimson: #dc2626;
+
+  --neo-border: 1px solid #e2e2df;
+  --neo-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --neo-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --neo-shadow-active: 0 1px 2px rgba(0, 0, 0, 0.06);
+  --radius-bento: 10px;
+
+  --neu-inset: none;
+  --neu-raised: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --neu-raised-sm: 0 1px 2px rgba(0, 0, 0, 0.03);
+}
+
+:root[data-theme="minimal"] body,
+:root[data-theme="minimal"] {
+  background: var(--bg-canvas);
+  background-image: none;
+  color: #18181b;
+}
+
+:root[data-theme="minimal"] .neo-card,
+:root[data-theme="minimal"] .bento-topbar,
+:root[data-theme="minimal"] .modal-card,
+:root[data-theme="minimal"] .drawer-panel,
+:root[data-theme="minimal"] .slot-card,
+:root[data-theme="minimal"] .pl-node-card,
+:root[data-theme="minimal"] .agent-card,
+:root[data-theme="minimal"] .history-item-card,
+:root[data-theme="minimal"] .mode-radio-card,
+:root[data-theme="minimal"] .dsh-monitor-card {
+  background: var(--bg-surface);
+  border: 1px solid #e2e2df;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+:root[data-theme="minimal"] .slot-card:hover,
+:root[data-theme="minimal"] .pl-node-card:hover,
+:root[data-theme="minimal"] .agent-card:hover,
+:root[data-theme="minimal"] .history-item-card:hover,
+:root[data-theme="minimal"] .mode-radio-card:hover {
+  border-color: #c8c8c4;
+}
+
+:root[data-theme="minimal"] .brand-squircle {
+  border: 1px solid #e2e2df;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+:root[data-theme="minimal"] .neu-input,
+:root[data-theme="minimal"] .neu-select,
+:root[data-theme="minimal"] .neu-textarea,
+:root[data-theme="minimal"] .blackbox-code {
+  background: var(--bg-subtle);
+  border: 1px solid #e2e2df;
+  box-shadow: none;
+  color: #18181b;
+}
+
+:root[data-theme="minimal"] .neu-input::placeholder,
+:root[data-theme="minimal"] .neu-textarea::placeholder {
+  color: #a1a1aa;
+}
+
+:root[data-theme="minimal"] .neu-input:focus,
+:root[data-theme="minimal"] .neu-select:focus,
+:root[data-theme="minimal"] .neu-textarea:focus {
+  background: #ffffff;
+  border-color: #c8c8c4;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
+}
+
+:root[data-theme="minimal"] .btn-neo {
+  border: 1px solid #e2e2df;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  background: #ffffff;
+  color: #18181b;
+  font-weight: 600;
+}
+
+:root[data-theme="minimal"] .btn-neo:hover:not(:disabled) {
+  border-color: #c8c8c4;
+  background: #efefed;
+  transform: none;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+:root[data-theme="minimal"] .btn-neo-primary {
+  background: #18181b;
+  color: #ffffff;
+  border-color: #18181b;
+}
+
+:root[data-theme="minimal"] .btn-neo-primary:hover:not(:disabled) {
+  background: #27272a;
+  color: #ffffff;
+  border-color: #27272a;
+}
+
+:root[data-theme="minimal"] .btn-neo-soft,
+:root[data-theme="minimal"] .btn-neo-sky,
+:root[data-theme="minimal"] .btn-neo-sun,
+:root[data-theme="minimal"] .btn-neo-mint {
+  background: var(--bg-subtle);
+  color: #18181b;
+  border-color: #e2e2df;
+}
+
+:root[data-theme="minimal"] .btn-neo-danger,
+:root[data-theme="minimal"] .btn-neo-abort {
+  background: #fef2f2;
+  color: #dc2626;
+  border: 1px solid #fecaca;
+}
+
+:root[data-theme="minimal"] .btn-neo-abort:hover:not(:disabled),
+:root[data-theme="minimal"] .btn-neo-danger:hover:not(:disabled) {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  color: #b91c1c;
+}
+
+:root[data-theme="minimal"] .btn-neo-abort.is-confirming {
+  background: #dc2626;
+  color: #ffffff;
+  border-color: #dc2626;
+}
+
+:root[data-theme="minimal"] .neo-badge,
+:root[data-theme="minimal"] .neo-status-pill,
+:root[data-theme="minimal"] .pill,
+:root[data-theme="minimal"] .pin-security-badge {
+  border: 1px solid #e2e2df;
+  box-shadow: none;
+  background: var(--bg-subtle);
+  color: #52525b;
+  font-variant-numeric: tabular-nums;
+}
+
+:root[data-theme="minimal"] .pill.active,
+:root[data-theme="minimal"] .mode-radio-card.active {
+  border-color: #18181b;
+  background: #ffffff;
+  color: #18181b;
+}
+
+:root[data-theme="minimal"] .pl-progress-track {
+  background: #efefed;
+  border: 1px solid #e2e2df;
+  box-shadow: none;
+}
+
+:root[data-theme="minimal"] .pl-progress-fill {
+  background: #2563eb;
+  box-shadow: none;
+}
+
+:root[data-theme="minimal"] .pl-node-card.is-active,
+:root[data-theme="minimal"] .slot-card.is-running-step {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.2), 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+:root[data-theme="minimal"] .pl-node-step,
+:root[data-theme="minimal"] .slot-order-badge {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-subtle);
+  color: #18181b;
+  border: 1px solid #e2e2df;
+  box-shadow: none;
+}
+
+:root[data-theme="minimal"] .dsh-live-dot,
+:root[data-theme="minimal"] .status-dot {
+  width: 6px;
+  height: 6px;
+  box-shadow: none;
+}
+
+:root[data-theme="minimal"] .dsh-live-dot.online,
+:root[data-theme="minimal"] .neo-status-pill.is-running {
+  color: #2563eb;
+  border-color: #bfdbfe;
+  background: #eff6ff;
+}
+
+:root[data-theme="minimal"] .slot-card.is-dragging-morph {
+  box-shadow: 0 12px 28px -6px rgba(0, 0, 0, 0.12);
+  border-color: #2563eb;
+}
+
+:root[data-theme="minimal"] .settings-divider {
+  height: 1px;
+  background: #e2e2df;
+}
+
+:root[data-theme="minimal"] .toast {
+  background: #18181b;
+  color: #ffffff;
+  border: 1px solid #27272a;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
+}
+
+:root[data-theme="minimal"] .toast.success {
+  background: #18181b;
+  color: #ffffff;
+  border-color: #18181b;
+}
+
+:root[data-theme="minimal"] .toast.error {
+  background: #fef2f2;
+  color: #dc2626;
+  border-color: #fecaca;
+}
+
+:root[data-theme="minimal"] .toast.info {
+  background: #ffffff;
+  color: #18181b;
+  border-color: #e2e2df;
+}

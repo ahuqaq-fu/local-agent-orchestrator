@@ -89,6 +89,7 @@ class WorkflowOrchestrator:
         self._watcher_stop = threading.Event()
         self._watcher_thread: threading.Thread | None = None
         self._stop_requested: set[str] = set()
+        self._rollback_requested: set[str] = set()
         # 确保默认 4 步标准业务岗位就绪
         self.db.ensure_default_workflow_slots("default")
 
@@ -676,7 +677,7 @@ class WorkflowOrchestrator:
             return res
 
         if action == "rollback":
-            res = await self.approve_task(task_id, decision="rollback", source="mobile_remote")
+            res = await self.rollback_task(task_id, source="mobile_remote")
             await _push("⏪ 已触发回滚上一步", str(res.get("message") or "正在退回上一步"), priority=4)
             return res
 
@@ -800,6 +801,50 @@ class WorkflowOrchestrator:
             }
 
         return {"ok": False, "action": action, "message": f"未识别的远程指令：{action}"}
+
+    async def rollback_task(self, task_id: str = "", *, source: str = "desktop_ui") -> dict[str, Any]:
+        """定向回滚指定任务至上一环节（支持 waiting_approval / running / paused 且当前步骤 > 1）。"""
+        target_id = str(task_id or "").lstrip("#").strip()
+        if not target_id:
+            return {"ok": False, "message": "未指定目标任务编号，无法执行返回上一环节"}
+
+        detail = self.get_task_detail(target_id)
+        if not detail:
+            return {"ok": False, "task_id": target_id, "message": "找不到对应的任务记录"}
+
+        status = str(detail.get("status") or "").lower()
+        if status not in ("running", "waiting_approval", "paused"):
+            return {"ok": False, "task_id": target_id, "message": "仅运行中、暂停中或等待放行的任务支持返回上一环节"}
+
+        active_slots = [s for s in self.db.list_workflow_slots(detail["flow_id"]) if s.get("enabled", True)]
+        cur_slot_id = detail.get("current_slot_id")
+        cur_idx = next((i for i, s in enumerate(active_slots) if s["slot_id"] == cur_slot_id), -1)
+        if cur_idx <= 0:
+            # 兜底看已完成步骤数（若正在第 1 步且尚未推进到第 2 步，拒绝回滚）
+            if len(detail.get("step_results") or []) <= 1 and cur_idx <= 0:
+                return {"ok": False, "task_id": target_id, "message": "当前处于第 1 步，无法继续返回上一环节"}
+
+        if target_id in self._pending_gates:
+            return await self.approve_task(target_id, decision="rollback", source=source)
+
+        self._rollback_requested.add(target_id)
+        pause_ev = self._pause_events.pop(target_id, None)
+        if pause_ev is not None:
+            pause_ev.set()
+        self.db.add_execution_log(
+            task_id=target_id,
+            slot_id=cur_slot_id,
+            agent_id=source,
+            status="rollback",
+            summary="已收到返回上一环节指令，当前步骤收束后将立即退回上一步重新执行",
+            duration_ms=0,
+        )
+        return {
+            "ok": True,
+            "task_id": target_id,
+            "decision": "rollback",
+            "message": f"任务 {target_id} 已触发返回上一环节",
+        }
 
     async def force_stop_task(self, task_id: str = "") -> dict[str, Any]:
         """强制终止任务及正在执行的子进程树（支持手机【立即停止】按钮与前端急停）。"""
@@ -1010,6 +1055,7 @@ class WorkflowOrchestrator:
         max_revisions = int(env_state.get("max_revisions", self.default_max_revisions))
 
         self._stop_requested.discard(task_id)
+        self._rollback_requested.discard(task_id)
         self.power_guard.acquire(task_id)
 
         try:
@@ -1382,6 +1428,23 @@ class WorkflowOrchestrator:
                     if task_id in self._stop_requested:
                         break
 
+                # 支持桌面端/手机端对运行中或暂停中任务的定向回滚
+                if task_id in self._rollback_requested:
+                    self._rollback_requested.discard(task_id)
+                    if slot_idx > 0:
+                        revision_feedback = "用户要求返回上一环节重新调整"
+                        will_finish = False
+                        next_slot_idx = slot_idx - 1
+                        await self.update_envelope_cas(
+                            task_id,
+                            lambda cur: (
+                                {**cur["envelope"], "task_status": "running"},
+                                slots[next_slot_idx]["slot_id"],
+                                cur["author_agent"],
+                                "running",
+                            ),
+                        )
+
                 if will_finish:
                     self.dsh.issue_directive(
                         task_id=task_id,
@@ -1449,6 +1512,7 @@ class WorkflowOrchestrator:
         finally:
             self._approval_events.pop(task_id, None)
             self._stop_requested.discard(task_id)
+            self._rollback_requested.discard(task_id)
             self.power_guard.release(task_id)
 
     def _build_task_stats(

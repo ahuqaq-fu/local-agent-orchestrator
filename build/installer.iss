@@ -3,7 +3,10 @@
 
 #define MyAppName "mobirail"
 #define MyAppEnName "mobirail"
-#define MyAppVersion "1.0.0"
+; 单一版本真相源位于 app/config.py -> APP_VERSION（打包前请保持与此一致，或通过 ISCC /DMyAppVersion=... 传入）
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.1"
+#endif
 #define MyAppPublisher "mobirail"
 #define MyAppExeName "mobirail.exe"
 

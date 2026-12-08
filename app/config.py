@@ -110,6 +110,9 @@ FALLBACK_VAULT_PATH: Path = DATA_DIR / ".vault_fallback.json"
 FRONTEND_DIR: Path = get_frontend_dir(BASE_DIR)
 SKILLS_BUILTIN_DIR: Path = get_skills_builtin_dir(BASE_DIR)
 
+# 全局单一版本真相源（Single Source of Truth）；打包脚本与前后端均动态读取此常量
+APP_VERSION: str = "1.0.1"
+
 HOST: str = "127.0.0.1"
 PORT: int = 12450
 KEYRING_SERVICE_NAME: str = "LocalAgentOrchestrator"
