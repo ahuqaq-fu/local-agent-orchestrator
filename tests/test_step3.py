@@ -145,7 +145,7 @@ class Step3WorkbenchAndForceStopTests(unittest.IsolatedAsyncioTestCase):
         html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
         js = (FRONTEND_DIR / "app.js").read_text(encoding="utf-8")
         self.assertIn("积木工作台", html)
-        self.assertIn("紧急强制停止", html)
+        self.assertIn('id="forceStopTaskBtn">紧急停止</button>', html)
         self.assertIn("完成后需手机确认放行", js)
         self.assertNotRegex(html, r'(?:src|href)\s*=\s*["\']https?://')
 

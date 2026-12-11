@@ -113,6 +113,25 @@ def resolve_cli_executable(raw: str, *, extra_dirs: list[Path] | None = None) ->
                 candidate = directory / f"{cleaned}{ext}"
                 if candidate.exists() and candidate.is_file():
                     return candidate.resolve()
+    if sys.platform == "win32" and cleaned.lower() in ("codex", "codex.exe"):
+        # 桌面快捷方式启动时没有 Codex 会话临时添加的 PATH。
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        try:
+            result = subprocess.run(
+                [str(shell), "-NoProfile", "-NonInteractive", "-Command",
+                 "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+                 "(Get-AppxPackage -Name OpenAI.Codex | Where-Object PackageFamilyName "
+                 "-eq 'OpenAI.Codex_2p2nqsd0c76g0').InstallLocation"],
+                capture_output=True, encoding="utf-8-sig", errors="replace", timeout=8,
+                creationflags=_WIN_NO_WINDOW_FLAGS,
+            )
+            for location in result.stdout.splitlines():
+                root = Path(location.strip())
+                candidate = root / "app/resources/codex.exe"
+                if root.is_absolute() and candidate.is_file():
+                    return candidate.resolve()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     return None
 
 

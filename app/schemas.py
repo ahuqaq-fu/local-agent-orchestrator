@@ -149,7 +149,13 @@ class PickFileResponse(BaseModel):
 
 
 # -------- 第 2 步：动态工作流与任务派发模型 --------
+class ParallelBot(BaseModel):
+    duty: str = Field(min_length=1, max_length=500, pattern=r"\S")
+    agent_id: str | None = None
+
+
 class WorkflowSlotItem(BaseModel):
+    bots: list[ParallelBot] = Field(default_factory=list, max_length=8)
     slot_id: str | None = Field(default=None, description="槽位唯一标识（新建可留空自动生成）")
     step_order: int = Field(..., ge=1, le=50, description="步骤顺序号")
     role_name: str = Field(..., min_length=1, max_length=80, description="岗位名称")
@@ -165,6 +171,7 @@ class WorkflowSlotItem(BaseModel):
 
 
 class WorkflowSlotResponse(BaseModel):
+    bots: list[ParallelBot] = Field(default_factory=list)
     slot_id: str
     flow_id: str
     step_order: int

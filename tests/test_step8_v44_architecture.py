@@ -359,7 +359,7 @@ class Step8V44ArchitectureTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(needle, js)
         for needle in (".pin-security-badge", ".slot-timeout-box", ".cheatsheet-box", ".pod-history", ".history-item-card"):
             self.assertIn(needle, css)
-        for needle in ('id="plHistoryPod"', 'id="devHistoryPod"', 'id="plHistorySearch"', 'id="quitAppBtn"'):
+        for needle in ('id="plHistoryPod"', 'id="plHistorySearch"', 'id="quitAppBtn"'):
             self.assertIn(needle, html)
         for needle in ("loadHistoryTasks", "openHistoryTask", "exportHistoryMarkdown", "/api/system/quit"):
             self.assertIn(needle, js)
@@ -653,7 +653,7 @@ class Step8V44ArchitectureTests(unittest.IsolatedAsyncioTestCase):
         import app as app_pkg
 
         self.assertEqual(app_pkg.__version__, APP_VERSION)
-        self.assertEqual(APP_VERSION, "1.0.1")
+        self.assertEqual(APP_VERSION, "1.0.2")
 
         adapter = _DummyStepAdapter({})
         app = create_app(

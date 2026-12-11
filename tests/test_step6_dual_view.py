@@ -81,8 +81,15 @@ class Step6DualViewAndSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="pipelineView"', html)
         self.assertIn('id="developerView"', html)
         self.assertIn('id="settingsModal"', html)
-        self.assertIn('id="blackboxDrawer"', html)
-        self.assertIn("查看底层日志与原始协议", html)
+        pipeline, developer = html.split('id="developerView"', 1)
+        for control in ("plPromptInput", "plHistoryPod", "plDeliverableMarkdown"):
+            self.assertIn(f'id="{control}"', pipeline)
+            self.assertNotIn(f'id="{control}"', developer)
+        for control in ("devRawLogs", "devRawEnvelope", "devOpenTaskBtn", "agentList"):
+            self.assertIn(f'id="{control}"', developer)
+            self.assertNotIn(f'id="{control}"', pipeline)
+        for removed in ("blackboxDrawer", "devHistoryPod", "taskPromptInput"):
+            self.assertNotIn(f'id="{removed}"', html)
         self.assertIn("流水线视图（推荐）", html)
         self.assertIn("开发者看板（完整调试）", html)
         self.assertIn("Ctrl+Shift+D", html)

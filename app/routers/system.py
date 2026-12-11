@@ -201,6 +201,51 @@ async def scan_ports(request: Request) -> ScanResponse:
     return ScanResponse(**result)
 
 
+def _open_native_folder_dialog() -> str:
+    """在独立线程中唤起 Windows 原生置顶文件夹选择对话框（用于补充扫描本地 GGUF 模型目录）。"""
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        root.attributes("-topmost", True)
+        root.update()
+        selected = filedialog.askdirectory(
+            parent=root,
+            title="选择本机 GGUF 模型所在文件夹",
+            mustexist=True,
+        )
+        return str(selected or "").strip()
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+@router.post("/pick-folder", response_model=PickFileResponse)
+async def pick_local_folder() -> PickFileResponse:
+    try:
+        chosen = await asyncio.to_thread(_open_native_folder_dialog)
+    except Exception as exc:
+        return PickFileResponse(
+            selected=False,
+            message=f"无法唤起系统文件夹选择框（可手动输入目录路径）：{exc}",
+        )
+
+    if not chosen:
+        return PickFileResponse(selected=False, message="已取消选择")
+
+    p = Path(chosen).resolve()
+    return PickFileResponse(
+        selected=True,
+        file_path=str(p),
+        file_name=p.name or str(p),
+        message=f"已选择目录：{p}",
+    )
+
+
 @router.post("/pick-file", response_model=PickFileResponse)
 async def pick_local_file() -> PickFileResponse:
     try:

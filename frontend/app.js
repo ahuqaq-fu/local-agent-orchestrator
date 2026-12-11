@@ -18,13 +18,6 @@
     { routing: "发汇报" }
   );
 
-  const ADAPTER_LABEL_MAP = {
-    official_api: "云端 API",
-    local_http: "本机服务",
-    cli_mcp: "本地 CLI",
-    web_playwright: "网页端 AI",
-  };
-
   const state = {
     token: "",
     viewMode: "pipeline",
@@ -34,7 +27,16 @@
     activePresetId: null,
     fetchedModels: [],
     selectedModels: new Set(),
-    discovered: { dedicated_tools: [], official_clis: [], local_models: [] },
+    discovered: {
+      dedicated_tools: [],
+      official_clis: [],
+      local_models: [],
+      downloaded_models: [],
+      sources: [],
+      summary: { dedicated_count: 0, cli_count: 0, local_model_count: 0, downloaded_count: 0 },
+    },
+    customModelDirs: [],
+    discoverInFlight: false,
     agents: [],
     allAgents: [],
     filterCap: "all",
@@ -48,7 +50,6 @@
     taskPollTimer: null,
     ntfyPairing: null,
     ntfyPollTimer: null,
-    dshStatus: null,
     pendingDeleteId: null,
     dragPayload: null,
     drawerSkillPath: "",
@@ -105,7 +106,10 @@
     }
     if (!resp.ok) {
       const msg = (data && (data.detail || data.message)) || `请求失败（状态码 ${resp.status}）`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = resp.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -153,149 +157,9 @@
     return { ok: true, missing: [], agent };
   }
 
-  // -------- 全局独立「流水线协调员 (可切换)」状态刷新与切换 --------
-  function renderCoordinatorSelectors() {
-    const activeId = (state.dshStatus && state.dshStatus.coordinator_agent_id) || "builtin_dsh";
-    const options = [
-      { id: "builtin_dsh", label: "dsh（内置规则调度 · 零延迟推荐）" },
-      ...(state.allAgents || []).map((a) => ({
-        id: a.agent_id,
-        label: `${a.display_name}${a.status === "disabled" ? "（已停用）" : ""}`,
-      })),
-    ];
-    ["plDshCoordinatorSelect", "devDshCoordinatorSelect"].forEach((selId) => {
-      const sel = $(selId);
-      if (!sel) return;
-      sel.innerHTML = options
-        .map((opt) => `<option value="${escHtml(opt.id)}">${escHtml(opt.label)}</option>`)
-        .join("");
-      sel.value = options.some((o) => o.id === activeId) ? activeId : "builtin_dsh";
-    });
-  }
-
-  function applyDshSnapshotToDom(data) {
-    if (!data) return;
-    state.dshStatus = data;
-    const titleText = data.coordinator_name || "流水线协调员 (dsh)";
-    ["plDshTitle", "devDshTitle"].forEach((id) => {
-      if ($(id)) $(id).textContent = titleText;
-    });
-    renderCoordinatorSelectors();
-
-    const badgeCls =
-      data.state === "routing" || data.state === "retrying"
-        ? "is-running"
-        : data.state === "waiting_approval"
-          ? "is-waiting"
-          : data.state === "completed"
-            ? "is-done"
-            : data.state === "stopped" || data.state === "error"
-              ? "is-error"
-              : "";
-
-    ["plDshStateBadge", "devDshStateBadge"].forEach((id) => {
-      const el = $(id);
-      if (!el) return;
-      el.textContent = data.state_label || "待命监听";
-      el.className = `neo-status-pill ${badgeCls}`;
-    });
-
-    const nodeText =
-      data.current_step > 0
-        ? `步骤 ${data.current_step}/${data.total_steps} · ${data.current_role}${data.assigned_tool ? ` (${data.assigned_tool})` : ""}`
-        : "待命监听中";
-    ["plDshCurrentNode", "devDshCurrentNode"].forEach((id) => {
-      if ($(id)) $(id).textContent = nodeText;
-    });
-
-    const ntfyText = data.ntfy_connected
-      ? "已连接发令频道"
-      : data.ntfy_running
-        ? "后台重连中..."
-        : "本地就绪";
-    ["plDshNtfyState", "devDshNtfyState"].forEach((id) => {
-      if ($(id)) $(id).textContent = ntfyText;
-    });
-
-    if ($("gatewayNtfyLed")) {
-      $("gatewayNtfyLed").classList.toggle("online", Boolean(data.ntfy_connected));
-    }
-    if ($("gatewayInterceptText")) {
-      $("gatewayInterceptText").textContent = `已安全拦截未授权消息：${data.ntfy_intercepted_count || 0} 次`;
-    }
-    if ($("devDshDirectiveLine") && data.last_directive) {
-      $("devDshDirectiveLine").textContent = JSON.stringify(data.last_directive);
-    }
-  }
-
-  async function switchCoordinator(agentId) {
-    const targetId = String(agentId || "builtin_dsh").trim() || "builtin_dsh";
-    try {
-      const data = await apiFetch("/api/system/dsh-coordinator", {
-        method: "PUT",
-        body: JSON.stringify({ agent_id: targetId }),
-      });
-      applyDshSnapshotToDom(data);
-      ["plDshTitle", "devDshTitle"].forEach((id) => {
-        if ($(id)) FLIP.pulse($(id));
-      });
-      showToast(data.message || `已切换全局协调员为「${data.coordinator_display_name || "dsh"}」`, "success", 3200);
-    } catch (err) {
-      showToast(`切换协调员失败：${err.message}`, "error", 4000);
-      renderCoordinatorSelectors();
-    }
-  }
-
-  function initCoordinatorSwitcher() {
-    ["plDshCoordinatorSelect", "devDshCoordinatorSelect"].forEach((selId) => {
-      const sel = $(selId);
-      if (!sel) return;
-      sel.addEventListener("change", () => {
-        switchCoordinator(sel.value);
-      });
-    });
-
-    // 支持从工具矩阵直接拖入任意工具到「全局调度中枢」卡片完成一键切换
-    ["devPodDsh", "plPodDsh"].forEach((podId) => {
-      const pod = $(podId);
-      if (!pod) return;
-      pod.addEventListener("dragover", (e) => {
-        if (!state.dragPayload || state.dragPayload.type !== "agent") return;
-        e.preventDefault();
-        pod.classList.add("drop-active");
-      });
-      pod.addEventListener("dragleave", () => {
-        pod.classList.remove("drop-active");
-      });
-      pod.addEventListener("drop", (e) => {
-        pod.classList.remove("drop-active");
-        const rawText = e.dataTransfer?.getData("text/plain") || "";
-        const dragAgentId =
-          (state.dragPayload && state.dragPayload.type === "agent" && state.dragPayload.agentId) ||
-          (rawText.startsWith("agent:") ? rawText.slice(6) : "");
-        if (!dragAgentId) return;
-        e.preventDefault();
-        if (dragAgentId === "__auto__") {
-          switchCoordinator("builtin_dsh");
-        } else {
-          switchCoordinator(dragAgentId);
-        }
-      });
-    });
-  }
-
-  async function refreshDshStatus() {
-    try {
-      const data = await apiFetch("/api/system/dsh-status");
-      applyDshSnapshotToDom(data);
-    } catch {
-      // 静默容错
-    }
-  }
-
-  // -------- 统一远程安全 PIN 三端同步（严格零硬编码：未设定时保持为空并展示安全锁定提示） --------
+  // -------- 统一远程安全 PIN 同步（严格零硬编码：未设定时保持为空并展示安全锁定提示） --------
   function syncPinInputs(pinConfigured) {
-    ["plPinInput", "gatewayPinInput", "ntfyPinInput"].forEach((id) => {
+    ["gatewayPinInput", "ntfyPinInput"].forEach((id) => {
       const inp = $(id);
       if (inp && document.activeElement !== inp) {
         inp.value = "";
@@ -396,13 +260,13 @@
   }
 
   function initAddToolModal() {
-    const open = (defaultTab = "cloud") => {
+    const open = (defaultTab = "local") => {
       $("addToolModal").classList.remove("hidden");
       switchAddToolTab(defaultTab);
     };
     const close = () => $("addToolModal").classList.add("hidden");
 
-    $("openAddToolBtn").addEventListener("click", () => open("cloud"));
+    $("openAddToolBtn").addEventListener("click", () => open("local"));
     $("emptyAddToolBtn").addEventListener("click", () => open("local"));
     $("closeAddToolBtn").addEventListener("click", close);
     $("addToolModal").addEventListener("click", (e) => {
@@ -650,41 +514,266 @@
     });
   }
 
-  function renderDiscoverGroup(containerId, countId, items, emptyText) {
-    $(countId).textContent = `${items.length} 项`;
-    const box = $(containerId);
-    if (!items.length) {
-      box.innerHTML = `<div class="scan-empty">${escHtml(emptyText)}</div>`;
+  const MAX_CUSTOM_MODEL_DIRS = 8;
+
+  function showDiscoverError(message) {
+    const banner = $("discoverErrorBanner");
+    if (!banner) return;
+    banner.textContent = String(message || "");
+    banner.classList.remove("hidden");
+  }
+
+  function clearDiscoverError() {
+    const banner = $("discoverErrorBanner");
+    if (!banner) return;
+    banner.textContent = "";
+    banner.classList.add("hidden");
+  }
+
+  function createEmptyNotice(text) {
+    const div = document.createElement("div");
+    div.className = "scan-empty";
+    div.textContent = text;
+    return div;
+  }
+
+  function renderCustomModelDirs() {
+    const list = $("customModelDirsList");
+    const quota = $("customModelDirCount");
+    if (quota) {
+      quota.textContent = `${state.customModelDirs.length} / ${MAX_CUSTOM_MODEL_DIRS}`;
+    }
+    if (!list) return;
+    list.replaceChildren();
+    state.customModelDirs.forEach((dirPath, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "discover-dir-chip";
+
+      const pathSpan = document.createElement("span");
+      pathSpan.className = "discover-dir-chip-path";
+      pathSpan.title = dirPath;
+      pathSpan.textContent = dirPath;
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "discover-dir-chip-remove";
+      rmBtn.setAttribute("aria-label", "移除此目录");
+      rmBtn.textContent = "×";
+      rmBtn.addEventListener("click", () => {
+        if (state.discoverInFlight) return;
+        state.customModelDirs.splice(idx, 1);
+        renderCustomModelDirs();
+        runDiscoverLocal();
+      });
+
+      chip.appendChild(pathSpan);
+      chip.appendChild(rmBtn);
+      list.appendChild(chip);
+    });
+  }
+
+  function addCustomModelDir(rawPath) {
+    const cleaned = String(rawPath || "").trim().replace(/^["']+|["']+$/g, "");
+    if (!cleaned) {
+      showDiscoverError("请输入或选择一个本机模型目录路径。");
       return;
     }
-    box.innerHTML = items
-      .map((item, idx) => {
-        const cfg = item.endpoint_config || {};
-        const addr = cfg.command_path || cfg.base_url || "";
-        const capsHtml = (item.capabilities || []).map((c) => `<span class="cap-tag">${escHtml(CAP_LABEL_MAP[c] || c)}</span>`).join("");
-        return `
-        <div class="discover-item">
-          <div class="discover-item-left">
-            <span class="discover-badge">${escHtml(item.badge || "AI")}</span>
-            <div class="discover-info">
-              <div class="discover-name">${escHtml(item.display_name)}</div>
-              <div class="discover-desc">${escHtml(item.description || "")}</div>
-              <div class="discover-path" title="${escHtml(addr)}">${escHtml(addr)}</div>
-              <div class="agent-mini-caps" style="margin-top:4px">${capsHtml}</div>
-            </div>
-          </div>
-          <button type="button" class="btn-neo ${item.already_registered ? "btn-neo-soft" : "btn-neo-mint"} btn-xs" data-idx="${idx}" ${item.already_registered ? "disabled" : ""}>
-            ${item.already_registered ? "已接入" : "一键接入"}
-          </button>
-        </div>`;
-      })
-      .join("");
-    box.querySelectorAll("button[data-idx]").forEach((btn) => {
+    if (state.customModelDirs.includes(cleaned)) {
+      showDiscoverError("该目录已在本次补充扫描列表中。");
+      return;
+    }
+    if (state.customModelDirs.length >= MAX_CUSTOM_MODEL_DIRS) {
+      showDiscoverError(`补充扫描目录最多支持 ${MAX_CUSTOM_MODEL_DIRS} 项，请先移除旧目录。`);
+      return;
+    }
+    clearDiscoverError();
+    state.customModelDirs.push(cleaned);
+    const input = $("customModelDirInput");
+    if (input) input.value = "";
+    renderCustomModelDirs();
+    runDiscoverLocal();
+  }
+
+  async function pickCustomModelDir(triggerBtn) {
+    if (state.discoverInFlight) return;
+    if (state.customModelDirs.length >= MAX_CUSTOM_MODEL_DIRS) {
+      showDiscoverError(`补充扫描目录最多支持 ${MAX_CUSTOM_MODEL_DIRS} 项，请先移除旧目录。`);
+      return;
+    }
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const res = await apiFetch("/api/system/pick-folder", { method: "POST" });
+      if (res && res.selected && res.folder_path) {
+        addCustomModelDir(res.folder_path);
+      }
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        showDiscoverError("鉴权令牌已失效，请关闭本窗口并重新从桌面打开软件。");
+      } else {
+        showToast(err.message || "打开目录选择器失败", "error");
+      }
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  function formatSourceStatusLabel(src) {
+    const status = String((src && src.status) || "unknown");
+    const count = typeof src?.count === "number" ? src.count : null;
+    switch (status) {
+      case "ok":
+        return count !== null ? `正常（${count} 项）` : "正常";
+      case "unreachable":
+        return "引擎未连接";
+      case "http_error":
+        return src && src.http_status ? `接口异常（HTTP ${src.http_status}）` : "接口异常";
+      case "invalid_response":
+        return "响应格式错误";
+      case "missing":
+        return "目录不存在";
+      case "partial":
+        return count !== null ? `部分可读（${count} 项）` : "部分可读";
+      default:
+        return status;
+    }
+  }
+
+  function renderDiscoverSources(sources) {
+    const list = $("discoverSourcesList");
+    const meta = $("discoverSourcesMeta");
+    const panel = $("discoverSourcesPanel");
+    if (!list || !meta) return;
+
+    const items = Array.isArray(sources) ? sources : [];
+    list.replaceChildren();
+    if (!items.length) {
+      meta.textContent = "暂无来源记录";
+      list.appendChild(createEmptyNotice("尚未返回来源探测记录。"));
+      return;
+    }
+
+    let okCount = 0;
+    let warnCount = 0;
+    items.forEach((src) => {
+      const st = String(src.status || "");
+      if (st === "ok") okCount += 1;
+      if (st === "http_error" || st === "invalid_response" || st === "partial") warnCount += 1;
+
+      const row = document.createElement("div");
+      row.className = "source-row";
+
+      const main = document.createElement("div");
+      main.className = "source-row-main";
+
+      const eng = document.createElement("span");
+      eng.className = "source-engine-tag";
+      eng.textContent = String(src.engine || "来源");
+
+      const loc = document.createElement("span");
+      loc.className = "source-location";
+      const locText = String(src.location || "");
+      loc.title = locText;
+      loc.textContent = locText;
+
+      main.appendChild(eng);
+      main.appendChild(loc);
+
+      const pill = document.createElement("span");
+      const safeStatusClass = /^[a-z0-9_]+$/i.test(st) ? st : "unknown";
+      pill.className = `source-status-pill status-${safeStatusClass}`;
+      pill.textContent = formatSourceStatusLabel(src);
+
+      row.appendChild(main);
+      row.appendChild(pill);
+      list.appendChild(row);
+    });
+
+    meta.textContent = warnCount > 0
+      ? `共 ${items.length} 个来源 · ${okCount} 正常 · ${warnCount} 项异常`
+      : `共 ${items.length} 个来源 · ${okCount} 个正常响应`;
+    if (panel && warnCount > 0) {
+      panel.open = true;
+    }
+  }
+
+  function renderDiscoverGroup(containerId, countId, items, emptyText) {
+    const countEl = $(countId);
+    if (countEl) countEl.textContent = `${items.length} 项`;
+    const box = $(containerId);
+    if (!box) return;
+    box.replaceChildren();
+
+    if (!items.length) {
+      box.appendChild(createEmptyNotice(emptyText));
+      return;
+    }
+
+    items.forEach((item) => {
+      const cfg = item.endpoint_config || {};
+      const addr = String(cfg.command_path || cfg.base_url || "");
+
+      const card = document.createElement("div");
+      card.className = "discover-item";
+
+      const left = document.createElement("div");
+      left.className = "discover-item-left";
+
+      const badge = document.createElement("span");
+      badge.className = "discover-badge";
+      badge.textContent = String(item.badge || "AI");
+
+      const info = document.createElement("div");
+      info.className = "discover-info";
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "discover-name";
+      nameEl.textContent = String(item.display_name || "");
+
+      const descEl = document.createElement("div");
+      descEl.className = "discover-desc";
+      descEl.textContent = String(item.description || "");
+
+      const pathEl = document.createElement("div");
+      pathEl.className = "discover-path";
+      pathEl.title = addr;
+      pathEl.textContent = addr;
+
+      const capsWrap = document.createElement("div");
+      capsWrap.className = "agent-mini-caps";
+      capsWrap.style.marginTop = "4px";
+      (item.capabilities || []).forEach((capKey) => {
+        const tag = document.createElement("span");
+        tag.className = "cap-tag";
+        tag.textContent = String(CAP_LABEL_MAP[capKey] || capKey);
+        capsWrap.appendChild(tag);
+      });
+
+      info.appendChild(nameEl);
+      info.appendChild(descEl);
+      info.appendChild(pathEl);
+      info.appendChild(capsWrap);
+
+      left.appendChild(badge);
+      left.appendChild(info);
+
+      const actions = document.createElement("div");
+      actions.className = "discover-item-actions";
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `btn-neo ${item.already_registered ? "btn-neo-soft" : "btn-neo-mint"} btn-xs`;
+      btn.disabled = Boolean(item.already_registered);
+      btn.textContent = item.already_registered ? "已接入" : "接入";
+
+      const testPill = document.createElement("span");
+      testPill.className = "discover-test-pill hidden";
+
       btn.addEventListener("click", async () => {
-        const item = items[Number(btn.dataset.idx)];
-        if (!item) return;
+        if (btn.disabled) return;
         btn.disabled = true;
         btn.textContent = "接入中...";
+        testPill.className = "discover-test-pill hidden";
+        testPill.textContent = "";
         try {
           const created = await apiFetch("/api/agents", {
             method: "POST",
@@ -695,45 +784,247 @@
               capabilities: item.capabilities || ["text"],
             }),
           });
-          await apiFetch(`/api/agents/${encodeURIComponent(created.agent_id)}/test`, { method: "POST" }).catch(() => null);
+          btn.textContent = "测通中...";
+          let testRes = null;
+          try {
+            testRes = await apiFetch(`/api/agents/${encodeURIComponent(created.agent_id)}/test`, { method: "POST" });
+          } catch (testErr) {
+            testRes = { ok: false, message: testErr.message || "连通测试请求失败" };
+          }
           item.already_registered = true;
           btn.className = "btn-neo btn-neo-soft btn-xs";
           btn.textContent = "已接入";
-          showToast(`已一键接入「${created.display_name}」`, "success");
+
+          const testOk = Boolean(testRes && testRes.ok);
+          testPill.className = `discover-test-pill ${testOk ? "is-ok" : "is-fail"}`;
+          testPill.textContent = testOk
+            ? `已测通${testRes.latency_ms ? `（${testRes.latency_ms}ms）` : ""}`
+            : `已接入但未测通：${String((testRes && testRes.message) || "请检查本地引擎状态")}`;
+
+          showToast(
+            testOk
+              ? `已接入并测通「${created.display_name}」`
+              : `已接入「${created.display_name}」，但连通检测未通过`,
+            testOk ? "success" : "info"
+          );
           await refreshAgentsAndSlots();
         } catch (err) {
           btn.disabled = false;
-          btn.textContent = "一键接入";
-          showToast(err.message, "error");
+          btn.textContent = "接入";
+          if (err.status === 401 || err.status === 403) {
+            showDiscoverError("鉴权令牌已失效，请关闭本窗口并重新从桌面打开软件。");
+          }
+          showToast(err.message || "接入失败", "error");
         }
       });
+
+      actions.appendChild(btn);
+      actions.appendChild(testPill);
+
+      card.appendChild(left);
+      card.appendChild(actions);
+      box.appendChild(card);
     });
   }
 
+  function renderDownloadedModels(items) {
+    const countEl = $("countDownloaded");
+    if (countEl) countEl.textContent = `${items.length} 项`;
+    const box = $("discoverDownloadedList");
+    if (!box) return;
+    box.replaceChildren();
+
+    if (!items.length) {
+      box.appendChild(createEmptyNotice("未在标准仓库或自定义目录中发现磁盘模型候选。"));
+      return;
+    }
+
+    items.forEach((item) => {
+      const card = document.createElement("div");
+      card.className = "discover-item is-downloaded";
+
+      const left = document.createElement("div");
+      left.className = "discover-item-left";
+
+      const badge = document.createElement("span");
+      badge.className = "discover-badge";
+      badge.textContent = String(item.engine || "GGUF").slice(0, 4).toUpperCase();
+
+      const info = document.createElement("div");
+      info.className = "discover-info";
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "discover-name";
+      nameEl.textContent = String(item.display_name || item.model_name || "");
+
+      const pathText = String(item.path || "");
+      const pathEl = document.createElement("div");
+      pathEl.className = "discover-path";
+      pathEl.title = pathText;
+      pathEl.textContent = pathText;
+
+      const stepEl = document.createElement("div");
+      stepEl.className = "discover-next-step";
+      stepEl.textContent = String(item.next_step || "请先在本机引擎中加载该模型，启动服务后重新扫描。");
+
+      info.appendChild(nameEl);
+      info.appendChild(pathEl);
+      info.appendChild(stepEl);
+
+      left.appendChild(badge);
+      left.appendChild(info);
+
+      const actions = document.createElement("div");
+      actions.className = "discover-item-actions";
+
+      const rescanBtn = document.createElement("button");
+      rescanBtn.type = "button";
+      rescanBtn.className = "btn-neo btn-neo-soft btn-xs";
+      rescanBtn.textContent = "重新扫描";
+      rescanBtn.addEventListener("click", () => runDiscoverLocal());
+
+      actions.appendChild(rescanBtn);
+
+      card.appendChild(left);
+      card.appendChild(actions);
+      box.appendChild(card);
+    });
+  }
+
+  function updateDiscoverSummaryUi(summary, allEmpty) {
+    const s = summary || {};
+    const setNum = (id, val) => {
+      const el = $(id);
+      if (el) el.textContent = String(Number.isFinite(val) ? val : 0);
+    };
+    setNum("sumLocalModelCount", s.local_model_count);
+    setNum("sumDownloadedCount", s.downloaded_count);
+    setNum("sumCliCount", s.cli_count);
+    setNum("sumDedicatedCount", s.dedicated_count);
+
+    const emptyBox = $("discoverAllEmptyBox");
+    if (emptyBox) {
+      emptyBox.classList.toggle("hidden", !allEmpty);
+    }
+  }
+
+  function setDiscoverLoading(loading) {
+    const rescanBtn = $("rescanLocalBtn");
+    const addBtn = $("addModelDirBtn");
+    const pickBtn = $("pickModelDirBtn");
+    const emptyRescanBtn = $("emptyRescanBtn");
+    if (rescanBtn) {
+      rescanBtn.disabled = loading;
+      rescanBtn.textContent = loading ? "扫描中..." : "重新扫描";
+    }
+    if (addBtn) addBtn.disabled = loading;
+    if (pickBtn) pickBtn.disabled = loading;
+    if (emptyRescanBtn) emptyRescanBtn.disabled = loading;
+  }
+
   async function runDiscoverLocal() {
-    const btn = $("rescanLocalBtn");
-    btn.disabled = true;
-    btn.textContent = "扫描中...";
+    if (state.discoverInFlight) return;
+    state.discoverInFlight = true;
+    clearDiscoverError();
+    setDiscoverLoading(true);
     try {
-      const data = await apiFetch("/api/agents/discover-local");
-      state.discovered = {
-        dedicated_tools: data.dedicated_tools || [],
-        official_clis: data.official_clis || [],
-        local_models: data.local_models || [],
+      const params = new URLSearchParams();
+      state.customModelDirs.forEach((dirPath) => {
+        params.append("model_dir", dirPath);
+      });
+      const qs = params.toString();
+      const url = qs ? `/api/agents/discover-local?${qs}` : "/api/agents/discover-local";
+      const data = await apiFetch(url);
+
+      const localModels = Array.isArray(data.local_models) ? data.local_models : [];
+      const downloadedModels = Array.isArray(data.downloaded_models) ? data.downloaded_models : [];
+      const officialClis = Array.isArray(data.official_clis) ? data.official_clis : [];
+      const dedicatedTools = Array.isArray(data.dedicated_tools) ? data.dedicated_tools : [];
+      const sources = Array.isArray(data.sources) ? data.sources : [];
+      const summary = data.summary || {
+        local_model_count: localModels.length,
+        downloaded_count: downloadedModels.length,
+        cli_count: officialClis.length,
+        dedicated_count: dedicatedTools.length,
       };
-      renderDiscoverGroup("discoverDedicatedList", "countDedicated", state.discovered.dedicated_tools, "未扫描到 dsh / WorkBuddy 文件或 8787 / 8790 监听端口");
-      renderDiscoverGroup("discoverCliList", "countCli", state.discovered.official_clis, "未检测到 agy / gemini / claude / codex 官方 CLI");
-      renderDiscoverGroup("discoverModelList", "countLocalModel", state.discovered.local_models, "未检测到运行中的 Ollama (11434) 或 LM Studio (1234)");
+
+      state.discovered = {
+        dedicated_tools: dedicatedTools,
+        official_clis: officialClis,
+        local_models: localModels,
+        downloaded_models: downloadedModels,
+        sources,
+        summary,
+      };
+
+      const totalCount =
+        (summary.local_model_count || 0) +
+        (summary.downloaded_count || 0) +
+        (summary.cli_count || 0) +
+        (summary.dedicated_count || 0);
+      updateDiscoverSummaryUi(summary, totalCount === 0);
+      renderDiscoverSources(sources);
+      renderDiscoverGroup(
+        "discoverModelList",
+        "countLocalModel",
+        localModels,
+        "未检测到运行中的 Ollama (11434) 或 LM Studio (1234) 在线模型"
+      );
+      renderDownloadedModels(downloadedModels);
+      renderDiscoverGroup(
+        "discoverCliList",
+        "countCli",
+        officialClis,
+        "未检测到 agy / gemini / claude / codex 官方 CLI"
+      );
+      renderDiscoverGroup(
+        "discoverDedicatedList",
+        "countDedicated",
+        dedicatedTools,
+        "未扫描到 dsh / WorkBuddy 文件或 8787 / 8790 监听端口"
+      );
     } catch (err) {
-      showToast(`扫描失败：${err.message}`, "error");
+      if (err.status === 401 || err.status === 403) {
+        showDiscoverError("鉴权令牌已失效（401/403），请关闭本页并重新从桌面启动软件后再扫描。");
+      } else if (err.status === 400) {
+        showDiscoverError(`目录校验未通过：${err.message}`);
+      } else {
+        showDiscoverError(`扫描失败：${err.message || "未知错误"}`);
+      }
+      showToast(`扫描失败：${err.message || "请查看上方提示"}`, "error");
     } finally {
-      btn.disabled = false;
-      btn.textContent = "重新扫描本机工具";
+      state.discoverInFlight = false;
+      setDiscoverLoading(false);
     }
   }
 
   function initLocalDiscoverAndManual() {
-    $("rescanLocalBtn").addEventListener("click", runDiscoverLocal);
+    $("rescanLocalBtn").addEventListener("click", () => runDiscoverLocal());
+    const addDirBtn = $("addModelDirBtn");
+    const dirInput = $("customModelDirInput");
+    const pickDirBtn = $("pickModelDirBtn");
+    const emptyPickBtn = $("emptyPickDirBtn");
+    const emptyRescanBtn = $("emptyRescanBtn");
+
+    if (addDirBtn && dirInput) {
+      addDirBtn.addEventListener("click", () => addCustomModelDir(dirInput.value));
+      dirInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addCustomModelDir(dirInput.value);
+        }
+      });
+    }
+    if (pickDirBtn) {
+      pickDirBtn.addEventListener("click", () => pickCustomModelDir(pickDirBtn));
+    }
+    if (emptyPickBtn) {
+      emptyPickBtn.addEventListener("click", () => pickCustomModelDir(emptyPickBtn));
+    }
+    if (emptyRescanBtn) {
+      emptyRescanBtn.addEventListener("click", () => runDiscoverLocal());
+    }
+    renderCustomModelDirs();
     renderCapCheckboxes("cliCaps", ["text", "coding", "desktop"]);
     renderCapCheckboxes("locCaps", ["text", "reporting"]);
 
@@ -799,13 +1090,63 @@
     });
   }
 
+  function toolDisplayName(agent) {
+    const prefixes = { web_playwright: "网页端", cli_mcp: "本地 CLI", local_http: "本机服务", official_api: "云端 API" };
+    const name = agent.display_name
+      .replace(/^(网页端(?: AI)?|本地 CLI|本机服务|云端 API) *[-–—] */i, "")
+      .replace(/[（(]免\s*API\s*Key[）)]\s*$/i, "")
+      .replace(/^OpenAI Codex CLI$/i, "OpenAI Codex")
+      .replace(/^Google Gemini CLI$/i, "Google Gemini")
+      .trim();
+    return prefixes[agent.adapter_type] ? `${prefixes[agent.adapter_type]} - ${name}` : name;
+  }
+
+  function toolQuotaSource(agent) {
+    const config = agent.endpoint_config || {};
+    if (agent.adapter_type === "web_playwright") {
+      return "该平台网页端登录账号的额度，由账号方案决定";
+    }
+    if (agent.adapter_type === "official_api") {
+      let host = "";
+      try { host = new URL(config.base_url).host; } catch {}
+      return host ? `API 接入方 ${host} · 按该服务的账号或密钥计量` : "按所配置 API 服务的账号或密钥计量";
+    }
+    if (agent.adapter_type === "local_http") {
+      return "由本机服务处理。若服务转接云端，由下游服务计量";
+    }
+    if (agent.adapter_type === "cli_mcp") {
+      const command = String(config.command_path || "").split(/[\\/]/).pop().replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase();
+      const known = { codex: "OpenAI Codex", gemini: "Google Gemini", claude: "Claude Code", agy: "Antigravity", antigravity: "Antigravity" };
+      if (command === "ollama") return "Ollama 本机引擎。若选用云端模型，由 Ollama 账号计量";
+      if (Object.hasOwn(known, command)) return `${known[command]} 的 CLI 认证配置，可能使用登录账号或 API 凭据`;
+      return "由本机工具的登录账号或凭据决定，具体来源请在该工具中查看";
+    }
+    return "来源待核实";
+  }
+
+  $("headerStats").addEventListener("click", () => {
+    const list = $("quotaList");
+    list.replaceChildren();
+    for (const agent of state.allAgents) {
+      const row = document.createElement("div");
+      const name = document.createElement("dt");
+      const source = document.createElement("dd");
+      name.textContent = toolDisplayName(agent);
+      source.textContent = toolQuotaSource(agent);
+      row.append(name, source);
+      list.append(row);
+    }
+    const dialog = $("quotaDialog");
+    dialog.showModal();
+  });
+
   // -------- 执行工具矩阵舱渲染（支持跨区拖拽 + FLIP） --------
   function renderAgents(withFlip = false) {
     const listEl = $("agentList");
     const emptyEl = $("agentEmptyState");
 
     const total = state.allAgents.length;
-    const okCount = state.allAgents.filter((a) => a.last_test_ok).length;
+    const okCount = state.allAgents.filter((a) => a.status === "idle" && a.last_test_ok === true).length;
     $("headerStats").textContent = `已接入 ${total} 个 · 可用 ${okCount} 个`;
 
     const doRender = () => {
@@ -821,25 +1162,18 @@
           const statusCls = a.status === "disabled" ? "disabled" : a.status === "cooldown" ? "cooldown" : "idle";
           const healthText = a.last_test_ok === true ? "就绪" : a.last_test_ok === false ? "待检查" : "未测";
           const healthCls = a.last_test_ok === true ? "ok" : "";
-          const badgeCls =
-            a.adapter_type === "web_playwright"
-              ? "badge-sky"
-              : a.adapter_type === "cli_mcp"
-                ? "badge-violet"
-                : a.adapter_type === "local_http"
-                  ? "badge-mint"
-                  : "badge-soft";
-          const capsHtml = (a.capabilities || [])
-            .map((c) => `<span class="cap-tag">${escHtml(CAP_LABEL_MAP[c] || c)}</span>`)
+          const name = toolDisplayName(a);
+          const labels = new Set((a.capabilities || []).map(c => CAP_LABEL_MAP[c] || c));
+          const capsHtml = [...labels]
+            .map(label => `<span class="cap-tag">${escHtml(label)}</span>`)
             .join("");
 
           return `
           <div class="tool-chip-card ${a.status === "disabled" ? "is-disabled" : ""}" draggable="true" data-drag-agent="${escHtml(a.agent_id)}" data-flip-id="tool-${escHtml(a.agent_id)}">
             <div class="tool-chip-top">
               <span class="status-dot ${statusCls}"></span>
-              <span class="neo-badge ${badgeCls}" style="font-size:10px;padding:1px 6px">${escHtml(ADAPTER_LABEL_MAP[a.adapter_type] || a.adapter_type)}</span>
+              <div class="tool-chip-name" title="${escHtml(name)}">${escHtml(name)}</div>
             </div>
-            <div class="tool-chip-name" title="${escHtml(a.display_name)}">${escHtml(a.display_name)}</div>
             <div class="agent-mini-caps">${capsHtml}</div>
             <div class="tool-chip-actions">
               <span class="health-chip ${healthCls}">${escHtml(healthText)}</span>
@@ -911,7 +1245,6 @@
 
   async function refreshAgentsAndSlots() {
     await loadAgents();
-    renderCoordinatorSelectors();
     renderSlots(false);
     renderPipelineView();
   }
@@ -1055,6 +1388,7 @@
       slot_id: s.slot_id || null,
       step_order: i + 1,
       role_name: (s.role_name || `步骤 ${i + 1}`).trim(),
+      bots: s.bots || [],
       bound_agent_id: s.bound_agent_id || null,
       required_capabilities: s.required_capabilities?.length ? s.required_capabilities : ["text"],
       skill_path: s.skill_path || null,
@@ -1085,7 +1419,6 @@
         ? state.allAgents
         : state.allAgents.filter((a) => (a.capabilities || []).includes(state.filterCap));
     renderAgents(false);
-    renderCoordinatorSelectors();
     renderSlots(false);
     renderPipelineView();
   }
@@ -1103,6 +1436,7 @@
       return;
     }
 
+    const botRow = bot => `<div data-bot><input maxlength="500" placeholder="分工职责" value="${escHtml(bot.duty || "")}"><select><option value="">沿用岗位工具</option>${state.allAgents.map(a => `<option value="${escHtml(a.agent_id)}" ${a.agent_id === bot.agent_id ? "selected" : ""}>${escHtml(toolDisplayName(a))}</option>`).join("")}</select><button type="button" data-delete-bot>移除</button></div>`;
     const agentOptions = (selectedId) => {
       const base = `<option value="">自动分配（按能力匹配）</option>`;
       return (
@@ -1110,7 +1444,7 @@
         state.allAgents
           .map(
             (a) =>
-              `<option value="${escHtml(a.agent_id)}" ${a.agent_id === selectedId ? "selected" : ""}>${escHtml(a.display_name)}</option>`
+              `<option value="${escHtml(a.agent_id)}" ${a.agent_id === selectedId ? "selected" : ""}>${escHtml(toolDisplayName(a))}</option>`
           )
           .join("")
       );
@@ -1180,13 +1514,17 @@
               </div>
 
               <div class="slot-dropzone">
-                <div class="slot-dropzone-label">
-                  <span>执行工具拖放槽（可从上方矩阵拖入）</span>
-                  <span class="drag-mini-tag">支持拖拽</span>
-                </div>
-                <select class="neu-input neu-input-sm" data-field="bound_agent_id">${agentOptions(slot.bound_agent_id)}</select>
+                <div class="slot-dropzone-label">执行工具</div>
+                <select class="neu-input neu-input-sm" data-field="bound_agent_id" aria-label="执行工具">${agentOptions(slot.bound_agent_id)}</select>
               </div>
 
+              <details class="form-row">
+                <summary>并行分工（${(slot.bots || []).length}）</summary>
+                <p>每行一项职责，最多八项，同时执行三项。留空沿用岗位工具，负责人汇总结果。</p>
+                <div data-bot-rows>${(slot.bots || []).map(bot => botRow(bot)).join("")}</div>
+                <button type="button" data-add-bot>添加分工</button>
+                <button type="button" data-save-bots>保存分工</button>
+              </details>
               <div class="form-row">
                 <label>步骤指南（岗位说明书）</label>
                 <select class="neu-input neu-input-sm" data-field="skill_path">${skillOptions(slot.skill_path)}</select>
@@ -1400,6 +1738,30 @@
         card.querySelector(".slot-role-title").textContent = e.target.value || `步骤 ${idx + 1}`;
       });
 
+      const rows = card.querySelector("[data-bot-rows]");
+      card.querySelector("[data-add-bot]").onclick = () => {
+        if (rows.children.length < 8) rows.insertAdjacentHTML("beforeend", botRow({}));
+      };
+      rows.onclick = e => {
+        if (e.target.closest("[data-delete-bot]")) e.target.closest("[data-bot]").remove();
+      };
+      card.querySelector("[data-save-bots]").onclick = async () => {
+        const bots = Array.from(rows.children, row => ({
+          duty: row.querySelector("input").value.trim(),
+          agent_id: row.querySelector("select").value || null,
+        }));
+        if (bots.some(b => !b.duty)) return showToast("请填写每项分工职责", "error");
+        const previous = state.slots[idx].bots;
+        state.slots[idx].bots = bots;
+        try {
+          await saveSlotsSilently();
+          renderSlots(true);
+          showToast("并行分工已保存", "success");
+        } catch (err) {
+          state.slots[idx].bots = previous;
+          showToast(err.message, "error");
+        }
+      };
       card.querySelector('[data-field="bound_agent_id"]').addEventListener("change", async (e) => {
         const chosen = e.target.value || null;
         if (chosen) {
@@ -1523,7 +1885,6 @@
 
     const active = ["queued", "running", "waiting_approval"].includes(status);
     setCanvasLocked(active);
-    $("runTaskBtn").disabled = active;
     $("forceStopTaskBtn").classList.toggle("hidden", !active);
     $("approveTaskBtn").classList.toggle("hidden", status !== "waiting_approval");
     syncTaskControlButtons();
@@ -1572,11 +1933,11 @@
       }
     });
 
-    $("runTaskBtn").addEventListener("click", async () => {
-      const prompt = $("taskPromptInput").value.trim();
+    $("plDispatchBtn").addEventListener("click", async () => {
+      const prompt = $("plPromptInput").value.trim();
       if (!prompt) {
         showToast("请先输入任务需求", "error");
-        $("taskPromptInput").focus();
+        $("plPromptInput").focus();
         return;
       }
       try {
@@ -1585,12 +1946,10 @@
           body: JSON.stringify({
             prompt,
             flow_id: "default",
-            extra_input: $("taskExtraInput").value.trim(),
+            extra_input: $("plExtraInput").value.trim(),
           }),
         });
         state.activeTaskId = res.task_id;
-        $("plPromptInput").value = prompt;
-        $("plExtraInput").value = $("taskExtraInput").value.trim();
         updateHeroStatus("running");
         showToast(state.viewMode === "pipeline" ? "任务总管已一键派活，正在接力施工" : `任务 ${res.task_id} 已开始执行 (v${res.version})`, "success", 2800);
         startTaskPolling(res.task_id);
@@ -1619,8 +1978,8 @@
       }
     });
 
-    $("copyDeliverableBtn").addEventListener("click", async () => {
-      const text = state.latestDeliverable || $("liveTaskDeliverable").textContent || "";
+    $("plCopyDeliverableBtn").addEventListener("click", async () => {
+      const text = state.latestDeliverable || state.activeTaskData?.summary || "";
       if (!text.trim()) {
         showToast("暂无可复制的内容", "info");
         return;
@@ -1678,9 +2037,8 @@
     }
     updateHeroStatus(data.status);
     renderTimeline(data.logs || []);
-    const output = data.deliverable || data.summary || "正在生成结果...";
     state.latestDeliverable = data.deliverable || "";
-    if ($("liveTaskDeliverable")) $("liveTaskDeliverable").textContent = output;
+    $("devRawLogs").textContent = JSON.stringify(data.logs || [], null, 2);
     if ($("devRawEnvelope")) {
       $("devRawEnvelope").textContent = JSON.stringify(
         { task_id: data.task_id, status: data.status, version: data.version, lock_state: data.lock_state, author_agent: data.author_agent, current_slot_id: data.current_slot_id, envelope: data.envelope || {} },
@@ -1699,7 +2057,6 @@
       try {
         const data = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`);
         applyTaskDetailToViews(data);
-        refreshDshStatus();
 
         if (["completed", "stopped", "failed"].includes(data.status)) {
           clearInterval(state.taskPollTimer);
@@ -1741,7 +2098,7 @@
       if (["running", "queued", "waiting_approval"].includes(data.status)) {
         startTaskPolling(taskId);
       }
-      const targetEl = state.viewMode === "pipeline" ? $("plDeliverableMarkdown") : $("liveTaskDeliverable");
+      const targetEl = $("plDeliverableMarkdown");
       if (targetEl && typeof targetEl.scrollIntoView === "function") {
         targetEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
@@ -1781,9 +2138,7 @@
       return hay.includes(q);
     });
 
-    ["plHistoryCountBadge", "devHistoryCountBadge"].forEach((id) => {
-      if ($(id)) $(id).textContent = `${list.length} 条`;
-    });
+    $("plHistoryCountBadge").textContent = `${list.length} 条`;
 
     const statusBadgeClass = (st) => {
       if (st === "completed") return "badge-mint";
@@ -1821,62 +2176,46 @@
           })
           .join("");
 
-    ["plHistoryList", "devHistoryList"].forEach((containerId) => {
-      const box = $(containerId);
-      if (!box) return;
-      box.innerHTML = html;
-      box.querySelectorAll("[data-hist-act]").forEach((btn) => {
-        btn.addEventListener("click", async (e) => {
-          e.stopPropagation();
-          const act = btn.dataset.histAct;
-          const tid = btn.dataset.id;
-          const item = (state.historyTasks || []).find((x) => x.task_id === tid);
-          if (!tid || !item) return;
+    const box = $("plHistoryList");
+    box.innerHTML = html;
+    box.querySelectorAll("[data-hist-act]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const act = btn.dataset.histAct;
+        const tid = btn.dataset.id;
+        const item = (state.historyTasks || []).find((x) => x.task_id === tid);
+        if (!tid || !item) return;
 
-          if (act === "view") {
-            await openHistoryTask(tid);
-          } else if (act === "reuse") {
-            if ($("plPromptInput")) $("plPromptInput").value = item.original_prompt || "";
-            if ($("taskPromptInput")) $("taskPromptInput").value = item.original_prompt || "";
-            if ($("plExtraInput")) $("plExtraInput").value = item.extra_input || "";
-            if ($("taskExtraInput")) $("taskExtraInput").value = item.extra_input || "";
-            window.scrollTo({ top: 0, behavior: "smooth" });
-            showToast("已将历史问题回填至顶部需求框，可直接修改并再次派发", "success", 2800);
-          } else if (act === "export") {
-            await exportHistoryMarkdown(tid);
-          } else if (act === "delete") {
-            try {
-              await apiFetch(`/api/tasks/${encodeURIComponent(tid)}`, { method: "DELETE" });
-              state.historyTasks = state.historyTasks.filter((x) => x.task_id !== tid);
-              renderHistoryPanels();
-              showToast("该条历史记录已删除", "info", 2200);
-            } catch (err) {
-              showToast(`删除失败：${err.message}`, "error", 3600);
-            }
+        if (act === "view") {
+          await openHistoryTask(tid);
+        } else if (act === "reuse") {
+          $("plPromptInput").value = item.original_prompt || "";
+          $("plExtraInput").value = item.extra_input || "";
+          window.scrollTo({ top: 0, behavior: "smooth" });
+          showToast("已将历史问题回填至顶部需求框，可直接修改并再次派发", "success", 2800);
+        } else if (act === "export") {
+          await exportHistoryMarkdown(tid);
+        } else if (act === "delete") {
+          try {
+            await apiFetch(`/api/tasks/${encodeURIComponent(tid)}`, { method: "DELETE" });
+            state.historyTasks = state.historyTasks.filter((x) => x.task_id !== tid);
+            renderHistoryPanels();
+            showToast("该条历史记录已删除", "info", 2200);
+          } catch (err) {
+            showToast(`删除失败：${err.message}`, "error", 3600);
           }
-        });
+        }
       });
     });
   }
 
   function initHistoryPanels() {
-    ["plHistorySearch", "devHistorySearch"].forEach((id) => {
-      const inp = $(id);
-      if (!inp) return;
-      inp.addEventListener("input", () => {
-        state.historyQuery = inp.value;
-        ["plHistorySearch", "devHistorySearch"].forEach((otherId) => {
-          if (otherId !== id && $(otherId)) $(otherId).value = inp.value;
-        });
-        renderHistoryPanels();
-      });
+    $("plHistorySearch").addEventListener("input", event => {
+      state.historyQuery = event.target.value;
+      renderHistoryPanels();
     });
-    ["plRefreshHistoryBtn", "devRefreshHistoryBtn"].forEach((id) => {
-      if ($(id)) {
-        $(id).addEventListener("click", () => {
-          loadHistoryTasks().then(() => showToast("已刷新历史问题列表", "info", 1800));
-        });
-      }
+    $("plRefreshHistoryBtn").addEventListener("click", () => {
+      loadHistoryTasks().catch(err => showToast(err.message, "error"));
     });
   }
 
@@ -1939,6 +2278,7 @@
     $("radioCardPipeline").classList.toggle("active", !isDev);
     $("radioCardDeveloper").classList.toggle("active", isDev);
     if (!isDev) renderPipelineView();
+    window.scrollTo(0, 0);
   }
 
   async function persistViewMode(mode) {
@@ -2091,7 +2431,7 @@
     $("plArchiveBtn").classList.toggle("hidden", upperStatus !== "COMPLETED");
     syncTaskControlButtons();
 
-    $("plStepSummaryHint").textContent = `共 ${slots.length} 个接力步骤`;
+    $("plStepSummaryHint").textContent = `共 ${slots.length} 步`;
     const lane = $("plRelayLane");
     if (!slots.length) {
       lane.innerHTML = `<div class="scan-empty" style="width:100%">暂无流水线步骤</div>`;
@@ -2099,11 +2439,11 @@
       const parts = [];
       slots.forEach((slot, idx) => {
         const boundAgent = slot.bound_agent_id ? state.allAgents.find((a) => a.agent_id === slot.bound_agent_id) : null;
-        const toolLabel = boundAgent ? boundAgent.display_name : "自动分配（按能力匹配）";
+        const toolLabel = boundAgent ? toolDisplayName(boundAgent) : "自动分配";
         const sr = resultBySlot.get(slot.slot_id);
 
         let cardCls = "is-pending";
-        let stateLabel = "等待上一棒交卷";
+        let stateLabel = task ? "等待上一棒交卷" : "未开始";
         if (slot.enabled === false) {
           cardCls = "is-pending";
           stateLabel = "已停用（跳过）";
@@ -2119,57 +2459,27 @@
 
         const summaryMd = sr && (sr.summary || sr.deliverable)
           ? renderSimpleMarkdown(sr.summary || String(sr.deliverable || "").slice(0, 260))
-          : cardCls === "is-active"
-            ? `<p>正在由 <strong>${escHtml(toolLabel)}</strong> 施工中...</p>`
-            : cardCls === "is-waiting"
-              ? renderSimpleMarkdown((task && task.summary) || "本棒已完成，等待你在电脑或手机发「PIN + 放行」拍板。")
-              : cardCls === "is-done"
-                ? `<p>已顺利交卷，已传递工序交接单至下一棒。</p>`
-                : `<p>等待上一棒交卷后自动接力启动。</p>`;
+          : cardCls === "is-waiting"
+            ? renderSimpleMarkdown(task?.summary || "等待审批")
+            : "";
 
         parts.push(`
           <article class="pl-node-card ${cardCls}" data-pl-slot-idx="${idx}">
             <div class="pl-node-top">
-              <span class="pl-node-step">0${idx + 1} ${escHtml(slot.role_name)}</span>
+              <span class="pl-node-step">${String(idx + 1).padStart(2, "0")} ${escHtml(slot.role_name)}</span>
               <span class="pl-node-state">${escHtml(stateLabel)}</span>
             </div>
-            <div class="pl-node-subtitle">执行器：${escHtml(toolLabel)}${slot.require_approval ? " · 卡点需手机放行" : ""}</div>
-            <div class="pl-node-summary">${summaryMd}</div>
-            <div class="slot-layer3-bar">
-              <button type="button" class="btn-neo btn-neo-soft btn-xs" data-pl-prompt="${idx}">编辑提示词</button>
-              <button type="button" class="btn-neo btn-neo-soft btn-xs" data-pl-logs="${idx}">详细日志</button>
-            </div>
+            <div class="pl-node-subtitle">${escHtml(toolLabel)}${slot.require_approval ? " · 需审批" : ""}</div>
+            ${summaryMd ? `<div class="pl-node-summary">${summaryMd}</div>` : ""}
           </article>
         `);
-        if (idx < slots.length - 1) {
-          const arrowCls = cardCls === "is-done" ? "is-done" : cardCls === "is-active" || cardCls === "is-waiting" ? "is-flowing" : "";
-          parts.push(`<div class="pl-arrow-connector ${arrowCls}" aria-hidden="true">→</div>`);
-        }
       });
       lane.innerHTML = parts.join("");
-      lane.querySelectorAll("[data-pl-prompt]").forEach((btn) => {
-        btn.addEventListener("click", () => openDetailDrawer(slots[Number(btn.dataset.plPrompt)], "prompt"));
-      });
-      lane.querySelectorAll("[data-pl-logs]").forEach((btn) => {
-        btn.addEventListener("click", () => openDetailDrawer(slots[Number(btn.dataset.plLogs)], "logs"));
-      });
     }
 
     const delivEl = $("plDeliverableMarkdown");
     delivEl.innerHTML = task && (task.deliverable || task.summary) ? renderSimpleMarkdown(task.deliverable || task.summary) : `<p>派发任务后，最终成果会以清晰排版展示在这里。</p>`;
 
-    if (task) {
-      const st = task.stats || {};
-      const durText = Number(st.total_duration_ms || 0) > 0 ? ` · 总耗时 ${(Number(st.total_duration_ms) / 1000).toFixed(2)}s` : "";
-      const statExtra = ` · 顶班${st.fallback_count || 0} / 重试${st.retry_count || 0} / 超时跳过${st.auto_skip_count || 0}`;
-      $("plBlackboxMeta").textContent = `task_id=${task.task_id} · status=${task.status} · version=v${task.version}${durText}${statExtra}`;
-      $("plRawEnvelope").textContent = JSON.stringify(task.envelope || {}, null, 2);
-      $("plRawLogs").textContent = JSON.stringify(logs, null, 2);
-    } else {
-      $("plBlackboxMeta").textContent = "暂无通信记录（派发任务后可在此查看原始工序交接单 JSON）";
-      $("plRawEnvelope").textContent = "{}";
-      $("plRawLogs").textContent = "[]";
-    }
   }
 
   function initViewModeAndSettings() {
@@ -2256,21 +2566,15 @@
       });
     }
 
-    $("plOpenAddToolBtn").addEventListener("click", () => { $("addToolModal").classList.remove("hidden"); switchAddToolTab("local"); });
     $("plManageStepsBtn").addEventListener("click", () => persistViewMode("developer"));
-    $("plJumpDevBtn").addEventListener("click", () => persistViewMode("developer"));
-    if ($("gatewayOpenQrBtn")) $("gatewayOpenQrBtn").addEventListener("click", () => $("openMobileRemoteBtn").click());
-
-    $("plDispatchBtn").addEventListener("click", () => {
-      const prompt = $("plPromptInput").value.trim();
-      if (!prompt) { showToast("请先输入任务需求", "error"); $("plPromptInput").focus(); return; }
-      $("taskPromptInput").value = prompt;
-      $("taskExtraInput").value = $("plExtraInput").value.trim();
-      $("runTaskBtn").click();
+    $("devOpenTaskBtn").addEventListener("click", () => persistViewMode("pipeline"));
+    if ($("gatewayOpenQrBtn")) $("gatewayOpenQrBtn").addEventListener("click", () => {
+      $("mobilePairingSection").open = true;
+      $("openMobileRemoteBtn").click();
     });
+
     $("plApproveBtn").addEventListener("click", () => $("approveTaskBtn").click());
     $("plStopBtn").addEventListener("click", () => $("forceStopTaskBtn").click());
-    $("plCopyDeliverableBtn").addEventListener("click", () => $("copyDeliverableBtn").click());
     $("plRejectBtn").addEventListener("click", () => {
       if (!state.activeTaskId) return;
       $("forceStopTaskBtn").click();
@@ -2280,8 +2584,7 @@
       const prompt = $("plPromptInput").value.trim() || state.activeTaskData?.original_prompt || "";
       if (!prompt) { showToast("请先输入任务内容", "error"); return; }
       $("plPromptInput").value = prompt;
-      $("taskPromptInput").value = prompt;
-      $("runTaskBtn").click();
+      $("plDispatchBtn").click();
     });
     $("plArchiveBtn").addEventListener("click", () => {
       if (state.activeTaskId) {
@@ -2324,7 +2627,13 @@
   // -------- 手机扫码遥控（含三模式二维码 + PIN 同步 + 远程任务自动接管） --------
   let lastSeenRemoteCmdId = null;
 
+  function updateGatewayStatus(info) {
+    $("gatewayNtfyLed").classList.toggle("online", Boolean(info.listener_connected));
+    $("gatewayInterceptText").textContent = `已安全拦截未授权消息：${info.intercepted_count || 0} 次`;
+  }
+
   function renderNtfyPairing(info) {
+    updateGatewayStatus(info);
     state.ntfyPairing = info;
     $("qrImgHttps").src = info.https_qr || "";
     $("qrImgDeeplink").src = info.deep_link_qr || "";
@@ -2374,6 +2683,37 @@
   }
 
   function initMobileRemoteModal() {
+    const probePanel = $("directProbePanel");
+    if (probePanel) {
+      let busy = false;
+      const updateProbe = async (method) => {
+        if (busy) return;
+        busy = true;
+        $("probeStart").disabled = $("probeStop").disabled = true;
+        try {
+          const options = { method, cache: "no-store" };
+          if (method === "POST") options.body = JSON.stringify({
+            bind: $("probeBind").value.trim(), port: Number($("probePort").value),
+            cert: $("probeCert").value.trim() || null, key: $("probeKey").value.trim() || null,
+          });
+          const data = await apiFetch("/api/direct-probe", options);
+          $("probeStart").disabled = data.running;
+          $("probeStop").disabled = !data.running;
+          $("probeStatus").textContent = data.running
+            ? `正在监听 ${data.bind}，端口 ${data.port}。临时口令：${data.token}`
+            : "直连验证已停止";
+        } catch (err) {
+          $("probeStatus").textContent = err.message;
+          $("probeStart").disabled = $("probeStop").disabled = false;
+        } finally { busy = false; }
+      };
+      probePanel.addEventListener("toggle", () => {
+        if (probePanel.open) updateProbe("GET");
+        else $("probeStatus").textContent = "";
+      });
+      $("probeStart").addEventListener("click", () => updateProbe("POST"));
+      $("probeStop").addEventListener("click", () => updateProbe("DELETE"));
+    }
     const close = () => {
       $("mobileRemoteModal").classList.add("hidden");
       clearInterval(state.ntfyPollTimer);
@@ -2495,8 +2835,7 @@
     };
     loadRemoteCheatsheet();
 
-    // 绑定三处远程安全 PIN 控制栏
-    bindPinBar("plPinInput", "plTogglePinBtn", "plSavePinBtn");
+    // 绑定远程安全 PIN 控制栏
     bindPinBar("gatewayPinInput", "gatewayTogglePinBtn", "gatewaySavePinBtn");
     bindPinBar("ntfyPinInput", "togglePinBtn", "savePinBtn");
   }
@@ -2516,17 +2855,16 @@
     initConfirmModal();
     initDetailDrawer();
     initWorkbench();
-    initCoordinatorSwitcher();
     initHistoryPanels();
     initMobileRemoteModal();
     initViewModeAndSettings();
 
     try {
-      await Promise.all([loadSystemInfo(), loadSettings(), loadPresets(), loadWorkbenchData(), loadHistoryTasks(), refreshNtfyPairing(), refreshDshStatus()]);
+      await Promise.all([loadSystemInfo(), loadSettings(), loadPresets(), loadWorkbenchData(), loadHistoryTasks(), refreshNtfyPairing()]);
       setInterval(() => {
-        refreshDshStatus();
         apiFetch("/api/ntfy/pairing")
           .then((info) => {
+            updateGatewayStatus(info);
             const fb = info && info.last_command_feedback;
             if (fb && fb.action === "dispatch" && fb.task_id && fb.cmd_id !== lastSeenRemoteCmdId) {
               renderNtfyPairing(info);

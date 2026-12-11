@@ -276,14 +276,12 @@ class Step7BentoDshPlaywrightTests(unittest.IsolatedAsyncioTestCase):
         for name, text in (("index.html", html), ("style.css", css), ("app.js", js), ("flip_animator.js", flip_js)):
             self.assertNotRegex(text, r"(cdn\.|unpkg\.com|jsdelivr|googleapis\.com/css|cdnjs)", msg=f"{name} 含外网 CDN")
 
-        # 2) 五大 Bento 模块化功能舱 + 独立 dsh 监控 + 第三层右滑抽屉
+        # 2) Bento 模块化功能舱与第三层右滑抽屉
         for needle in (
             "bento-12-grid",
             "pod-task",
-            "pod-dsh",
             "pod-gateway",
             "pod-toolbox",
-            "流水线协调员 (dsh)",
             'id="detailDrawer"',
             'src="/static/flip_animator.js"',
         ):
@@ -302,15 +300,19 @@ class Step7BentoDshPlaywrightTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIn(needle, css)
 
-        # 4) FLIP 动画引擎 + 6 个直白能力词 + 独立 dsh 状态刷新 + 提示词抽屉接口
+        # 4) FLIP 动画引擎 + 6 个直白能力词 + 提示词抽屉接口
         self.assertIn("class FlipAnimator", flip_js)
         self.assertIn("cubic-bezier(0.22, 1, 0.36, 1)", flip_js)
         for cap_label in ("写文字", "想方案", "写代码", "看图片", "控电脑", "发汇报"):
             self.assertIn(cap_label, js)
-        for api_path in ("/api/system/dsh-status", "/api/system/dsh-coordinator", "/api/workflows/skill-content"):
-            self.assertIn(api_path, js)
-        for sel_id in ('id="plDshCoordinatorSelect"', 'id="devDshCoordinatorSelect"'):
-            self.assertIn(sel_id, html)
+        self.assertIn("/api/workflows/skill-content", js)
+        for api_path in ("/api/system/dsh-status", "/api/system/dsh-coordinator"):
+            self.assertNotIn(api_path, js)
+        for panel_id in ('id="plPodDsh"', 'id="devPodDsh"'):
+            self.assertNotIn(panel_id, html)
+        for control_id in ('id="gatewayPinInput"', 'id="gatewayNtfyLed"', 'id="gatewayInterceptText"'):
+            self.assertIn(control_id, html)
+        self.assertIn("updateGatewayStatus(info)", js)
 
         # 5) 验证静默防弹窗标志与精准错误映射（超时不再误报额度已满）
         cli_src = (PROJECT_ROOT / "app" / "adapters" / "cli_mcp.py").read_text(encoding="utf-8")

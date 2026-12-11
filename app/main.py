@@ -12,6 +12,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import APP_VERSION, FRONTEND_DIR, HOST, PORT, resolve_data_dir
 from app.database import Database
+from app.direct_connection_probe import DesktopProbe
+from app.routers import direct_probe
 from app.dsh_coordinator import DshCoordinator
 from app.ntfy_service import HttpSender, NtfyService
 from app.orchestrator import AdapterFactory, WorkflowOrchestrator
@@ -42,6 +44,7 @@ def create_app(
         try:
             yield
         finally:
+            application.state.direct_probe.stop()
             application.state.orchestrator.stop_timeout_watcher()
             await application.state.ntfy.stop_ntfy_listener()
             application.state.power_guard.release_all()
@@ -76,6 +79,7 @@ def create_app(
         return response
 
     app.state.data_dir = resolved_data
+    app.state.direct_probe = DesktopProbe(resolved_data / "direct_probe.db")
     app.state.db = Database(resolved_data / "pipeline.db")
     if seed_builtin_tools:
         app.state.db.ensure_builtin_tool_pool()
@@ -133,6 +137,7 @@ def create_app(
     app.state.quit_app_cb = None
 
     app.include_router(agents.router)
+    app.include_router(direct_probe.router)
     app.include_router(system.router)
     app.include_router(workflows.router)
     app.include_router(tasks.router)

@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from app.adapters.cli_mcp import resolve_cli_executable
+from app.model_inventory import scan_model_files
 from app.error_translator import translate_exception, translate_http_error
 
 KNOWN_LOCAL_PORTS: list[dict[str, Any]] = [
@@ -272,86 +273,47 @@ def _find_dedicated_file(
     return None
 
 
-async def _probe_ollama_models(
-    client: httpx.AsyncClient,
-    registered_keys: set[tuple[str, str]],
-) -> list[dict[str, Any]]:
-    url = "http://127.0.0.1:11434/api/tags"
+async def _probe_model_engine(client, engine, base_url, route, field, registered):
+    source = {"engine": engine, "location": base_url + route, "status": "ok"}
     try:
-        resp = await client.get(url)
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        raw_models = data.get("models") if isinstance(data, dict) else []
-        items: list[dict[str, Any]] = []
-        base_url = "http://127.0.0.1:11434/v1"
-        for m in raw_models or []:
-            name = str((m or {}).get("name") or (m or {}).get("model") or "").strip()
-            if not name:
-                continue
-            items.append(
-                {
-                    "id": f"ollama_{name}",
-                    "engine": "Ollama",
-                    "badge": "OL",
-                    "display_name": f"Ollama · {name}",
-                    "description": "本机 Ollama 已下载模型，零费用完全离线运行",
-                    "adapter_type": "official_api",
-                    "endpoint_config": {
-                        "base_url": base_url,
-                        "model_name": name,
-                        "timeout_sec": 120,
-                        "vendor_preset": "ollama_local",
-                    },
-                    "requires_api_key": False,
-                    "capabilities": ["text", "reasoning", "coding"],
-                    "already_registered": (base_url.lower(), name.lower()) in registered_keys,
-                }
-            )
-        return items
-    except Exception:
-        return []
+        response = await client.get(source["location"])
+        response.raise_for_status()
+        rows = response.json()[field]
+        if not isinstance(rows, list):
+            raise ValueError("无效模型列表")
+    except httpx.HTTPStatusError as exc:
+        source.update(status="http_error", http_status=exc.response.status_code)
+        return [], source
+    except httpx.RequestError:
+        source["status"] = "unreachable"
+        return [], source
+    except (KeyError, TypeError, ValueError):
+        source["status"] = "invalid_response"
+        return [], source
 
-
-async def _probe_lmstudio_models(
-    client: httpx.AsyncClient,
-    registered_keys: set[tuple[str, str]],
-) -> list[dict[str, Any]]:
-    url = "http://127.0.0.1:1234/v1/models"
-    try:
-        resp = await client.get(url)
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        raw_models = data.get("data") if isinstance(data, dict) else []
-        items: list[dict[str, Any]] = []
-        base_url = "http://127.0.0.1:1234/v1"
-        for m in raw_models or []:
-            mid = str((m or {}).get("id") or "").strip()
-            if not mid:
-                continue
-            items.append(
-                {
-                    "id": f"lmstudio_{mid}",
-                    "engine": "LM Studio",
-                    "badge": "LM",
-                    "display_name": f"LM Studio · {mid}",
-                    "description": "本机 LM Studio 已加载模型，零费用离线调用",
-                    "adapter_type": "official_api",
-                    "endpoint_config": {
-                        "base_url": base_url,
-                        "model_name": mid,
-                        "timeout_sec": 120,
-                        "vendor_preset": "lmstudio_local",
-                    },
-                    "requires_api_key": False,
-                    "capabilities": ["text", "reasoning", "coding"],
-                    "already_registered": (base_url.lower(), mid.lower()) in registered_keys,
-                }
-            )
-        return items
-    except Exception:
-        return []
+    ollama = engine == "Ollama"
+    prefix = "ollama" if ollama else "lmstudio"
+    endpoint = base_url + "/v1"
+    items = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = (row.get("name") or row.get("model")) if ollama else row.get("id")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        name = name.strip()
+        items[name] = {
+            "id": f"{prefix}_{name}", "engine": engine, "model_name": name,
+            "status": "available", "badge": "OL" if ollama else "LM",
+            "display_name": f"{engine} · {name}", "description": "本机引擎已列出该模型",
+            "adapter_type": "official_api", "requires_api_key": False,
+            "endpoint_config": {"base_url": endpoint, "model_name": name,
+                                "timeout_sec": 120, "vendor_preset": prefix + "_local"},
+            "capabilities": ["text", "reasoning", "coding"],
+            "already_registered": (endpoint.lower(), name.lower()) in registered,
+        }
+    source["count"] = len(items)
+    return list(items.values()), source
 
 
 async def discover_local_tools(
@@ -359,6 +321,7 @@ async def discover_local_tools(
     *,
     extra_search_dirs: list[Path] | None = None,
     extra_cli_dirs: list[Path] | None = None,
+    model_dirs: list[Path] | None = None,
     http_transport: httpx.AsyncBaseTransport | None = None,
     port_timeout_sec: float = 0.45,
 ) -> dict[str, Any]:
@@ -392,7 +355,7 @@ async def discover_local_tools(
     # 板块 A：官方免密钥 CLI 扫描
     official_clis: list[dict[str, Any]] = []
     for spec in OFFICIAL_CLI_SPECS:
-        resolved = resolve_cli_executable(spec["command"], extra_dirs=extra_cli_dirs)
+        resolved = await asyncio.to_thread(resolve_cli_executable, spec["command"], extra_dirs=extra_cli_dirs)
         if resolved is None:
             continue
         resolved_str = str(resolved)
@@ -484,25 +447,32 @@ async def discover_local_tools(
         client_kwargs["transport"] = http_transport
 
     async with httpx.AsyncClient(**client_kwargs) as client:
-        bridge_results, ollama_models, lmstudio_models = await asyncio.gather(
+        bridge_results, ollama, lmstudio, inventory = await asyncio.gather(
             asyncio.gather(*[_probe_bridge(s) for s in DEDICATED_BRIDGE_PORTS]),
-            _probe_ollama_models(client, reg_model_pairs),
-            _probe_lmstudio_models(client, reg_model_pairs),
+            _probe_model_engine(client, "Ollama", "http://127.0.0.1:11434", "/api/tags", "models", reg_model_pairs),
+            _probe_model_engine(client, "LM Studio", "http://127.0.0.1:1234", "/v1/models", "data", reg_model_pairs),
+            asyncio.to_thread(scan_model_files, model_dirs or []),
         )
 
     for br in bridge_results:
         if br is not None:
             dedicated_tools.append(br)
 
-    local_models = [*ollama_models, *lmstudio_models]
+    local_models = ollama[0] + lmstudio[0]
+    available = {(m["engine"], m["model_name"].casefold()) for m in local_models}
+    files, directories = inventory
+    pending = [m for m in files if (m["engine"], m["model_name"].casefold()) not in available]
     return {
         "dedicated_tools": dedicated_tools,
         "official_clis": official_clis,
         "local_models": local_models,
+        "downloaded_models": pending,
+        "sources": [ollama[1], lmstudio[1], *directories],
         "summary": {
             "dedicated_count": len(dedicated_tools),
             "cli_count": len(official_clis),
             "local_model_count": len(local_models),
+            "downloaded_count": len(pending),
         },
     }
 

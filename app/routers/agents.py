@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -91,11 +92,14 @@ async def list_vendor_presets() -> dict[str, Any]:
 
 
 @router.get("/discover-local")
-async def discover_local(request: Request) -> dict[str, Any]:
+async def discover_local(request: Request, model_dir: list[str] | None = Query(default=None)) -> dict[str, Any]:
     """一键发现本机专属工具（dsh / WorkBuddy）、免密钥官方 CLI 与本地 Ollama / LM Studio 模型。"""
     db = _get_db(request)
     existing = db.list_agents()
-    return await discover_local_tools(existing_agents=existing)
+    roots = [Path(value).expanduser() for value in model_dir or []]
+    if len(roots) > 8 or any(not p.is_absolute() or p == Path(p.anchor) or p.anchor.startswith("//") or p.anchor.startswith(chr(92) * 2) for p in roots):
+        raise HTTPException(400, "最多选择八个本机模型目录，请填写完整目录路径并避开磁盘根目录")
+    return await discover_local_tools(existing_agents=existing, model_dirs=roots)
 
 
 @router.post("/fetch-models", response_model=FetchModelsResponse)

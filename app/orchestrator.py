@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import secrets
@@ -958,6 +959,40 @@ class WorkflowOrchestrator:
             )
         return "\n\n".join(sections)
 
+    async def _parallel_reports(self, task_id, slot, leader, user_prompt):
+        limit = asyncio.Semaphore(3)
+        workers = []
+        for bot in slot["bots"]:
+            agent = self.db.get_agent(bot["agent_id"]) if bot.get("agent_id") else leader
+            if not agent or agent["status"] != "idle":
+                raise ValueError(f"分工「{bot['duty']}」指定的工具不可用")
+            workers.append((bot, agent))
+
+        async def run(bot, agent):
+            async with limit:
+                if task_id in self._stop_requested:
+                    raise ValueError("任务已停止")
+                key = self.security.get_secret(agent["key_ref"]) if agent.get("key_ref") else None
+                adapter = self.adapter_factory(agent, key)
+                result = await adapter.execute(
+                    f"你负责岗位「{slot['role_name']}」中的分工：{bot['duty']}。只提交分析或修改建议，由负责人统一实施。",
+                    user_prompt,
+                )
+                ok = result.ok and bool(result.output.strip())
+                self.db.add_execution_log(task_id=task_id, slot_id=slot["slot_id"],
+                    agent_id=agent["agent_id"], status="success" if ok else "failed",
+                    summary=f"并行分工「{bot['duty']}」" + ("完成" if ok else "失败"),
+                    duration_ms=result.latency_ms)
+                if not ok:
+                    raise ValueError(f"{bot['duty']}：{result.error_message or '无输出'}")
+                return {"duty": bot["duty"], "agent_id": agent["agent_id"], "report": result.output[:12000]}
+
+        results = await asyncio.gather(*(run(bot, agent) for bot, agent in workers), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return results
+
     async def _invoke_agent_with_envelope(
         self,
         *,
@@ -1094,6 +1129,7 @@ class WorkflowOrchestrator:
                 tried_agents: set[str] = set()
                 step_envelope: TaskEnvelopePayload | None = None
                 used_agent: dict[str, Any] | None = None
+                reports = None
                 last_error_msg = ""
 
                 while True:
@@ -1149,6 +1185,17 @@ class WorkflowOrchestrator:
                         prev_envelope=prev_envelope,
                         revision_feedback=revision_feedback,
                     )
+
+                    if slot.get("bots"):
+                        if reports is None:
+                            try:
+                                reports = await self._parallel_reports(task_id, slot, agent, user_prompt)
+                            except Exception as exc:
+                                last_error_msg = f"并行分工失败：{exc}"
+                                break
+                        if task_id in self._stop_requested:
+                            break
+                        user_prompt += "\n请核对各分工报告并统一交付岗位结果。\n" + json.dumps(reports, ensure_ascii=False)
 
                     env_obj, exec_res, was_repaired = await self._invoke_agent_with_envelope(
                         agent=agent,
@@ -1219,6 +1266,7 @@ class WorkflowOrchestrator:
                 step_dict = step_envelope.model_dump()
                 step_record = {
                     **step_dict,
+                    **({"bot_reports": reports} if reports else {}),
                     "slot_id": slot["slot_id"],
                     "agent_name": used_agent["display_name"],
                     "completed_at": datetime.now(timezone.utc).isoformat(),

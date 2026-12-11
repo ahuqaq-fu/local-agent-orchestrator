@@ -159,6 +159,8 @@ class Database:
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(workflow_slots);").fetchall()
             }
+            if "bots" not in cols:
+                conn.execute("ALTER TABLE workflow_slots ADD COLUMN bots TEXT NOT NULL DEFAULT '[]'")
             if "require_approval" not in cols:
                 conn.execute(
                     "ALTER TABLE workflow_slots ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0;"
@@ -627,6 +629,7 @@ class Database:
                     "step_order": int(r["step_order"]),
                     "role_name": r["role_name"],
                     "bound_agent_id": r["bound_agent_id"],
+                    "bots": json.loads(r["bots"]),
                     "required_capabilities": caps,
                     "skill_path": r["skill_path"],
                     "require_approval": req_app or ask_pop,
@@ -674,8 +677,8 @@ class Database:
                     INSERT INTO workflow_slots (
                         slot_id, flow_id, step_order, role_name,
                         bound_agent_id, required_capabilities, skill_path,
-                        require_approval, ask_popup, timeout_skip_sec, enabled, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        require_approval, ask_popup, timeout_skip_sec, enabled, updated_at, bots
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         slot_id,
@@ -690,6 +693,7 @@ class Database:
                         timeout_skip_sec,
                         enabled_flag,
                         now,
+                        json.dumps(item.get("bots", []), ensure_ascii=False),
                     ),
                 )
         return self.list_workflow_slots(flow_id)
