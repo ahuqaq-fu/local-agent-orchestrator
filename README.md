@@ -2,7 +2,9 @@
 
 面向 Windows 的多智能体（Agent）流水线工作台。配置岗位和执行工具，提交任务后查看执行进度、审批卡点与最终成果。
 
-**[下载 Windows x64 安装包](https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/latest/download/mobirail-Setup-v1.0.2.exe)** · [版本说明与校验值](https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/latest) · [反馈问题](https://github.com/ahuqaq-fu/local-agent-orchestrator/issues)
+**[下载当前正式版 v1.0.1](https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/tag/v1.0.1)** · [试用 v1.0.2 预览版](https://github.com/ahuqaq-fu/local-agent-orchestrator/releases/tag/v1.0.2) · [反馈问题](https://github.com/ahuqaq-fu/local-agent-orchestrator/issues)
+
+以下功能说明适用于 v1.0.2 Windows 桌面预览版。下一次正式发布将安排在手机端交付之后。
 
 ## 快速开始
 
